@@ -413,6 +413,11 @@ ADDRESS_WEAK_RE = re.compile(
     re.IGNORECASE,
 )
 
+#: How an address points at a door without naming a street.
+ADDRESS_LANDMARK_RE = re.compile(
+    r"^(?:near|nr\.?|opp\.?|opposite|behind|beside|next\s+to)\b", re.IGNORECASE
+)
+
 #: An address is written in short pieces. Anything longer is a sentence.
 ADDRESS_MAX_WORDS_PER_PIECE = 5
 ADDRESS_MAX_WORDS_PER_LINE = 14
@@ -518,6 +523,7 @@ SEPARATORS = set(" \t|•·∙●◦-–—/,;")
 CATEGORY_LABELS = {
     "email": "Email addresses",
     "phone": "Phone numbers",
+    "id": "ID numbers",
     "url": "LinkedIn / web profiles / personal sites",
     "location": "Address / location",
     "heading": "Contact headings",
@@ -611,6 +617,9 @@ def _phone_spans(text: str) -> Iterable[tuple[int, int]]:
     """Yield phone-number spans, filtered down to realistic digit counts."""
     for match in PHONE_RE.finditer(text):
         digits = sum(ch.isdigit() for ch in match.group())
+        # "2019 2020 2021" is a run of years, not a number to ring.
+        if all(YEAR_RE.match(group) for group in re.split(r"[\s.\-]+", match.group())):
+            continue
         if PHONE_MIN_DIGITS <= digits <= PHONE_MAX_DIGITS:
             yield match.span()
     # A number partly hidden with x's or stars ("94xxx45xxx") still goes.
@@ -839,6 +848,8 @@ def _names_only_a_place(piece: str) -> bool:
         return False  # a door, flat, floor, plot or sector number
     if ADDRESS_STRONG_RE.search(stripped) or ADDRESS_WEAK_RE.search(stripped):
         return False  # names a street or a building
+    if ADDRESS_LANDMARK_RE.match(stripped):
+        return False  # "Near Bus Stand": how to find the door
     return True
 
 
@@ -974,12 +985,7 @@ def _number_labels(
     False when a marks, date or similar label is. Lines with no label either
     way are left out, and the line's own text decides.
     """
-    boxes: list[pymupdf.Rect | None] = []
-    for _text, spans in page_lines:
-        box = None
-        for _s, _e, rect in spans:
-            box = pymupdf.Rect(rect) if box is None else box | rect
-        boxes.append(box)
+    boxes = _line_boxes(page_lines)
 
     def verdict(text: str) -> bool | None:
         if len(text.split()) > NUMBER_LABEL_MAX_WORDS:
@@ -1001,14 +1007,11 @@ def _number_labels(
         for other, other_box in enumerate(boxes):
             if other == number or other_box is None:
                 continue
-            overlap = min(box.y1, other_box.y1) - max(box.y0, other_box.y0)
-            if overlap > 0.5 * min(box.height, other_box.height):
+            if _same_row(box, other_box):
                 said = verdict(page_lines[other][0])
                 if said is not None:
                     own_row.append(said)
-            elif other_box.y1 <= box.y0 + 1 and (
-                min(box.x1, other_box.x1) > max(box.x0, other_box.x0)
-            ):
+            elif other_box.y1 <= box.y0 + 1 and _same_column(box, other_box):
                 above.append(other)
 
         if own_row:
@@ -1029,6 +1032,227 @@ def _number_labels(
                 break
             lowest = boxes[other].y0
     return found
+
+
+# ---------------------------------------------------------- CV sections ----
+
+#: Which part of the CV a line sits in tells personal from professional when
+#: there is no label beside it. A heading has to be a short line alone on its
+#: row, so "Languages Known" in a details table does not end the section.
+PERSONAL_HEADING_RE = re.compile(
+    r"^(?:personal(?:\s+(?:details?|information|info|profile|particulars|data|background))?"
+    r"|bio\s*-?\s*data"
+    r"|contact(?:\s+(?:details?|information|info))?"
+    r"|(?:(?:permanent|current|present|residential)\s+)?address)$",
+    re.IGNORECASE,
+)
+PROFESSIONAL_HEADING_RE = re.compile(
+    r"\b(?:experience|employment|education|educational|qualifications?|academics?"
+    r"|examinations?|projects?|skills?|certifications?|achievements?|training"
+    r"|internships?|summary|objective|responsibilities|career|awards?"
+    r"|competenc(?:y|ies)|expertise|work\s+history)\b",
+    re.IGNORECASE,
+)
+SECTION_HEADING_MAX_WORDS = 4
+
+#: On a line in a professional section these name an employer or a college, so
+#: its address is not the candidate's. Beside a street word they do the same
+#: anywhere: "St. Xavier's College, Pune".
+ORGANISATION_RE = re.compile(
+    r"\b(?:pvt|private|ltd|limited|llp|inc|corp|company|bank|branch|office|factory"
+    r"|plant|college|school|university|institute|hospital)\b",
+    re.IGNORECASE,
+)
+
+
+def _line_boxes(
+    page_lines: list[tuple[str, list[tuple[int, int, pymupdf.Rect]]]],
+) -> list[pymupdf.Rect | None]:
+    """The rectangle each line of text fills."""
+    boxes: list[pymupdf.Rect | None] = []
+    for _text, spans in page_lines:
+        box = None
+        for _s, _e, rect in spans:
+            box = pymupdf.Rect(rect) if box is None else box | rect
+        boxes.append(box)
+    return boxes
+
+
+def _same_row(box: pymupdf.Rect, other: pymupdf.Rect) -> bool:
+    return min(box.y1, other.y1) - max(box.y0, other.y0) > 0.5 * min(box.height, other.height)
+
+
+def _same_column(box: pymupdf.Rect, other: pymupdf.Rect) -> bool:
+    return min(box.x1, other.x1) > max(box.x0, other.x0)
+
+
+def _alone_on_row(number: int, boxes: list[pymupdf.Rect | None]) -> bool:
+    box = boxes[number]
+    return box is not None and not any(
+        other != number and other_box is not None and _same_row(box, other_box)
+        for other, other_box in enumerate(boxes)
+    )
+
+
+def _line_sections(
+    page_lines: list[tuple[str, list[tuple[int, int, pymupdf.Rect]]]],
+    carried: str | None,
+) -> tuple[list[str | None], str | None]:
+    """
+    "personal", "professional" or None for each line, and what the next page
+    starts in. A line belongs to the nearest heading above it in its column, so
+    each side of a two-column CV keeps its own section.
+    """
+    boxes = _line_boxes(page_lines)
+    headings: list[tuple[int, str]] = []
+    for number, (text, _spans) in enumerate(page_lines):
+        cleaned = text.strip(_NUMBER_EDGE)
+        if (
+            not cleaned
+            or ":" in cleaned
+            or re.search(r"\d", cleaned)
+            or len(cleaned.split()) > SECTION_HEADING_MAX_WORDS
+            or not _alone_on_row(number, boxes)
+        ):
+            continue
+        if PERSONAL_HEADING_RE.match(cleaned):
+            headings.append((number, "personal"))
+        elif PROFESSIONAL_HEADING_RE.search(cleaned):
+            headings.append((number, "professional"))
+
+    sections: list[str | None] = []
+    for number, box in enumerate(boxes):
+        section = carried
+        if box is not None:
+            best = None
+            for heading, kind in headings:
+                top = boxes[heading]
+                if top.y0 <= box.y0 and _same_column(box, top) and (
+                    best is None or top.y0 > best[0]
+                ):
+                    best = (top.y0, kind)
+            if best:
+                section = best[1]
+        sections.append(section)
+    if headings:
+        carried = max(headings, key=lambda h: boxes[h[0]].y0)[1]
+    return sections, carried
+
+
+def _followed_by_address(number: int, boxes: list[pymupdf.Rect | None], page_lines) -> bool:
+    """Whether the short lines straight under a number are a street or a city."""
+    box = boxes[number]
+    below = [
+        i
+        for i, other in enumerate(boxes)
+        if other is not None and i != number and other.y0 >= box.y1 - 1 and _same_column(box, other)
+    ]
+    lowest = box.y1
+    for other in sorted(below, key=lambda i: boxes[i].y0)[:3]:
+        if boxes[other].y0 - lowest > box.height * ADDRESS_BLOCK_LINE_GAP:
+            return False
+        if not _alone_on_row(other, boxes):
+            return False
+        text = page_lines[other][0]
+        if len(text.split()) > ADDRESS_MAX_WORDS_PER_PIECE:
+            return False
+        if ADDRESS_WEAK_RE.search(text) or _is_known_places(text):
+            return True
+        lowest = boxes[other].y1
+    return False
+
+
+def _address_verdicts(
+    page_lines: list[tuple[str, list[tuple[int, int, pymupdf.Rect]]]],
+    sections: list[str | None],
+    header_limit: float,
+) -> dict[int, bool]:
+    """
+    Lines judged address (True) or not (False) from where they sit.
+
+    Nearby labels come first (see _number_labels). With none, the section
+    decides: under Personal Details or in the CV's header a number alone on its
+    row, or a line naming a street, is the candidate's address; under Experience
+    or Education a number is marks or a date, and an address beside an employer
+    or college is theirs. A postcode or a door plus a street is still removed in
+    a professional section unless it names an employer: an address typed after
+    the last heading has to go.
+    """
+    verdicts = _number_labels(page_lines)
+    boxes = _line_boxes(page_lines)
+    for number, (text, _spans) in enumerate(page_lines):
+        box = boxes[number]
+        if number in verdicts or box is None:
+            continue
+        section = sections[number]
+        lone = _is_lone_number(text) and _alone_on_row(number, boxes)
+        street = (
+            bool(ADDRESS_WEAK_RE.search(text))
+            and not ORGANISATION_RE.search(text)
+            and not DETAIL_ROW_RE.match(text.strip())
+            and len(text.split()) <= ADDRESS_MAX_WORDS_PER_LINE
+        )
+        if section == "professional":
+            door = any(_is_door_number(p.strip(_NUMBER_EDGE)) for p in _pieces(text))
+            if ORGANISATION_RE.search(text) and _is_confirmed_address(text)[0]:
+                verdicts[number] = False
+            elif door and not _has_address_words(text) and not ADDRESS_WEAK_RE.search(text):
+                verdicts[number] = False
+        elif section == "personal":
+            if lone or street:
+                verdicts[number] = True
+        elif box.y0 <= header_limit:
+            if lone or (street and ("," in text or PLACE_RE.search(text))):
+                verdicts[number] = True
+        elif lone and _followed_by_address(number, boxes, page_lines):
+            verdicts[number] = True
+    return verdicts
+
+
+# ----------------------------------------------------------- ID numbers ----
+
+#: An individual's PAN (the fourth letter is always P), so a GSTIN or a
+#: company's PAN is not caught without a label saying what it is.
+PERSON_PAN_RE = re.compile(r"\b[A-Z]{3}P[A-Z]\d{4}[A-Z]\b")
+AADHAAR_RE = re.compile(
+    r"(?<![\d/-])[2-9]\d{3}[\s-]\d{4}[\s-]\d{4}(?![\d/-])"
+    r"|(?<!\d)[2-9]\d{11}(?!\d)"
+    r"|(?<![\w*])(?:[xX*]{4}[\s-]?){2}\d{4}(?!\d)"
+)
+DRIVING_LICENCE_RE = re.compile(r"\b[A-Z]{2}[-\s]?\d{2}[-\s]?(?:19|20)\d{2}[-\s]?\d{7}\b")
+#: Too like a part or batch code to take on sight, so only in a personal section.
+PERSONAL_ONLY_ID_RE = re.compile(r"\b[A-Z]\d{7}\b|\b[A-Z]{3}\d{7}\b")
+
+_ID_LABEL = (
+    r"(?:aadh?aa?r(?:\s*card)?|uid|pan(?:\s*card)?|passport"
+    r"|driv(?:ing|er'?s?)\s*licen[cs]e|dl|voter(?:'?s)?(?:\s*(?:id|card))?)"
+    r"(?:\s*(?:nos?\.?|number|num|#|id|details?))*"
+)
+_ID_VALUE = r"(?-i:[A-Z0-9*](?:[A-Z0-9*\s/-]{4,22})[A-Z0-9](?![A-Za-z0-9]))"
+LABELLED_ID_RE = re.compile(
+    rf"\b{_ID_LABEL}[\s.:#\-–—]*{_ID_VALUE}", re.IGNORECASE
+)
+ID_LABEL_ONLY_RE = re.compile(rf"^[\s|•·\-–—]*{_ID_LABEL}[\s.:#\-–—|]*$", re.IGNORECASE)
+ID_VALUE_RE = re.compile(_ID_VALUE, re.IGNORECASE)
+
+
+def _enough_digits(text: str) -> bool:
+    return sum(ch.isdigit() for ch in text) >= 4
+
+
+def _id_spans(text: str, personal: bool) -> list[tuple[int, int]]:
+    """Where Aadhaar, PAN, passport, licence and voter ID numbers sit on a line."""
+    spans = [m.span() for pattern in (PERSON_PAN_RE, DRIVING_LICENCE_RE) for m in pattern.finditer(text)]
+    # Three years in a row are the same shape as a spaced Aadhaar number.
+    spans += [
+        m.span()
+        for m in AADHAAR_RE.finditer(text)
+        if not all(YEAR_RE.match(group) for group in re.split(r"[\s-]", m.group()))
+    ]
+    spans += [m.span() for m in LABELLED_ID_RE.finditer(text) if _enough_digits(m.group())]
+    if personal:
+        spans += [m.span() for m in PERSONAL_ONLY_ID_RE.finditer(text)]
+    return spans
 
 
 def _address_block_lines(
@@ -1556,6 +1780,7 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
     """
     report = RedactionReport(page_count=doc.page_count)
     protect = candidate_name.strip()
+    carried_section: str | None = None
 
     for page in doc:
         if not page.get_text().strip():
@@ -1582,7 +1807,8 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
             )
             for text, spans in page_lines
         ]
-        number_labels = _number_labels(page_lines)
+        sections, carried_section = _line_sections(page_lines, carried_section)
+        number_labels = _address_verdicts(page_lines, sections, header_limit)
         address_block = _address_block_lines(geometry, protect, number_labels)
         contact_links = _contact_links(page)
 
@@ -1591,8 +1817,19 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
             found: list[tuple[int, int, str]] = []
             found += [(m.start(), m.end(), "email") for m in EMAIL_RE.finditer(text)]
             found += [(s, e, "url") for s, e in _url_spans(text)]
-            found += [(s, e, "phone") for s, e in _phone_spans(text)]
             line_top = min(rect.y0 for _s, _e, rect in spans) if spans else 0.0
+            ids = _id_spans(
+                text,
+                personal=sections[number] == "personal"
+                or (sections[number] is None and line_top <= header_limit),
+            )
+            found += [(s, e, "id") for s, e in ids]
+            # An Aadhaar number has a phone number's digit count; it is an ID.
+            found += [
+                (s, e, "phone")
+                for s, e in _phone_spans(text)
+                if not any(s < ie and e > is_ for is_, ie in ids)
+            ]
             found += [
                 (s, e, "url")
                 for s, e in _social_spans(
@@ -1648,6 +1885,17 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
                 for _s, _e, cat in line_hits[n]
             ):
                 line_hits[number].append((0, len(text), "heading"))
+            elif ID_LABEL_ONLY_RE.match(text):
+                # "Passport No" in one column and its number in the next.
+                values = [
+                    n
+                    for n in row
+                    if ID_VALUE_RE.search(page_lines[n][0]) and _enough_digits(page_lines[n][0])
+                ]
+                for n in values:
+                    line_hits[n].append((0, len(page_lines[n][0]), "id"))
+                if values:
+                    line_hits[number].append((0, len(text), "heading"))
 
         targets: list[pymupdf.Rect] = []
         for (text, spans), kept in zip(page_lines, line_hits):
