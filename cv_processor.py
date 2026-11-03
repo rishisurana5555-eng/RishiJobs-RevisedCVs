@@ -449,7 +449,7 @@ ADDRESS_LABEL_RE = re.compile(
     r"^[\s|•·\-–—]*"
     r"(?:(?:current|present|permanent|residential|residence|home|local"
     r"|correspondence|mailing|postal)\s+)?"
-    r"(?:addresses?|addr|locations?|residence|residing\s+at|based\s+(?:in|at)"
+    r"(?:address(?:es)?|addr|locations?|residence|residing\s+at|based\s+(?:in|at)"
     r"|house\s+address|city)"
     r"\b[\s.:\-–—|]*",
     re.IGNORECASE,
@@ -725,16 +725,24 @@ def _rects_for_span(
 #: more common on a CV: "2021", "2021 - 2023".
 YEAR_RE = re.compile(r"^(?:19|20)\d{2}(?:\s*[-–—/]\s*(?:(?:19|20)\d{2}|present))?$", re.IGNORECASE)
 
+#: A month and year, as a job's dates are written: "05/2018", "12-2019".
+MONTH_YEAR_RE = re.compile(r"^(?:0?[1-9]|1[0-2])\s*[-/]\s*(?:19|20)\d{2}$")
+
 
 def _is_door_number(piece: str) -> bool:
     """A bare flat or door number - but not a year, which looks identical."""
     stripped = piece.strip()
-    if YEAR_RE.match(stripped):
+    if YEAR_RE.match(stripped) or MONTH_YEAR_RE.match(stripped):
         return False
     wing = WING_DOOR_NUMBER_RE.match(stripped)
     if wing:
         return not YEAR_RE.match(wing.group(1))
     return bool(DOOR_NUMBER_RE.match(stripped))
+
+
+#: Punctuation around a number in a table cell: ": 12/3,".
+_NUMBER_EDGE = " \t.,;:|-–—"
+SCORE_RE = re.compile(r"^(\d{1,4})\s*/\s*(\d{1,4})$")
 
 
 def _has_address_context(text: str) -> bool:
@@ -745,12 +753,39 @@ def _has_address_context(text: str) -> bool:
     one is present, "Prestige Towers" or "MG Road" elsewhere on the line can
     be taken at face value without a number beside it.
     """
-    if re.search(r"\b\d{6}\b", text) or UK_POSTCODE_RE.search(text):
+    if _has_address_words(text):
         return True
+    # A number alone on its line proves nothing: in a table every cell is a line
+    # of its own, so "301/600" under "Result" would read as a flat. The labels
+    # around it decide that one (see _number_labels).
+    if _is_lone_number(text):
+        return False
     return any(
-        _is_door_number(piece.strip()) or ADDRESS_STRONG_RE.search(piece)
+        _is_door_number(piece.strip())
+        and (not _is_score(piece) or ADDRESS_WEAK_RE.search(text))
         for piece in _pieces(text)
     )
+
+
+def _has_address_words(text: str) -> bool:
+    """A postcode or an unmistakable address word: proof no label can overturn."""
+    if re.search(r"\b\d{6}\b", text) or UK_POSTCODE_RE.search(text):
+        return True
+    return any(ADDRESS_STRONG_RE.search(piece) for piece in _pieces(text))
+
+
+def _is_lone_number(text: str) -> bool:
+    """Whether the line holds a door-number shape and nothing else."""
+    return _is_door_number(text.strip(_NUMBER_EDGE))
+
+
+def _is_score(piece: str) -> bool:
+    """Marks out of a round total, "450/500" or "8/10", rather than a door."""
+    match = SCORE_RE.match(piece.strip(_NUMBER_EDGE))
+    if not match:
+        return False
+    got, total = int(match.group(1)), int(match.group(2))
+    return got <= total and (total in (4, 5, 7, 10) or total % 50 == 0)
 
 
 def _is_address_piece(piece: str, context: bool = False) -> bool:
@@ -825,7 +860,11 @@ def _is_confirmed_address(text: str) -> tuple[bool, int]:
         remainder = text[label.end():]
         # A bare "Location" as a column heading introduces nothing; require
         # something address-shaped after the label.
-        if PLACE_RE.search(remainder) or _has_address_context(remainder):
+        if (
+            PLACE_RE.search(remainder)
+            or _has_address_context(remainder)
+            or _is_lone_number(remainder)
+        ):
             return True, label.start()
     return _has_address_context(text), 0
 
@@ -908,8 +947,94 @@ def _continues_an_address(text: str, protect: str) -> bool:
     )
 
 
+#: Labels that say what a number beside or under them is. Only short lines count
+#: as labels, so a sentence that happens to use one of these words does not.
+NUMBER_ADDRESS_LABEL_RE = re.compile(
+    r"\b(?:address(?:es)?|addr|residence|residing|flat|house|door|plot|street"
+    r"|road|pin\s*code|pincode|location)\b",
+    re.IGNORECASE,
+)
+NUMBER_OTHER_LABEL_RE = re.compile(
+    r"%|\b(?:marks?|results?|scores?|cgpa|cgpi|sgpa|gpa|grades?|percent(?:age)?"
+    r"|aggregate|division|class|rank|total|obtained|out\s+of|year|date|duration"
+    r"|period|batch|passing|semester|sem|salary|ctc|lpa|experience|exp|age)\b",
+    re.IGNORECASE,
+)
+NUMBER_LABEL_MAX_WORDS = 4
+
+
+def _number_labels(
+    page_lines: list[tuple[str, list[tuple[int, int, pymupdf.Rect]]]],
+) -> dict[int, bool]:
+    """
+    Lines whose only sign of an address is a number, judged by the labels nearby.
+
+    Reads left and right along the row, then up the column past any other
+    numbers, as a person reads a table. True when an address label is found,
+    False when a marks, date or similar label is. Lines with no label either
+    way are left out, and the line's own text decides.
+    """
+    boxes: list[pymupdf.Rect | None] = []
+    for _text, spans in page_lines:
+        box = None
+        for _s, _e, rect in spans:
+            box = pymupdf.Rect(rect) if box is None else box | rect
+        boxes.append(box)
+
+    def verdict(text: str) -> bool | None:
+        if len(text.split()) > NUMBER_LABEL_MAX_WORDS:
+            return None
+        if NUMBER_ADDRESS_LABEL_RE.search(text):
+            return True
+        return False if NUMBER_OTHER_LABEL_RE.search(text) else None
+
+    found: dict[int, bool] = {}
+    for number, (text, _spans) in enumerate(page_lines):
+        box = boxes[number]
+        if box is None or _has_address_words(text):
+            continue
+        if not any(_is_door_number(p.strip(_NUMBER_EDGE)) for p in _pieces(text)):
+            continue
+
+        own_row: list[bool] = []
+        above: list[int] = []
+        for other, other_box in enumerate(boxes):
+            if other == number or other_box is None:
+                continue
+            overlap = min(box.y1, other_box.y1) - max(box.y0, other_box.y0)
+            if overlap > 0.5 * min(box.height, other_box.height):
+                said = verdict(page_lines[other][0])
+                if said is not None:
+                    own_row.append(said)
+            elif other_box.y1 <= box.y0 + 1 and (
+                min(box.x1, other_box.x1) > max(box.x0, other_box.x0)
+            ):
+                above.append(other)
+
+        if own_row:
+            found[number] = any(own_row)
+            continue
+        # Nearest first. Other numbers in the column are its values, so the
+        # search carries on past them to the heading; any other text ends it.
+        lowest = box.y0
+        for other in sorted(above, key=lambda i: -boxes[i].y1):
+            if lowest - boxes[other].y1 > box.height * ADDRESS_BLOCK_LINE_GAP:
+                break
+            other_text = page_lines[other][0]
+            said = verdict(other_text)
+            if said is not None:
+                found[number] = said
+                break
+            if not re.search(r"\d", other_text) or len(other_text.split()) > 2:
+                break
+            lowest = boxes[other].y0
+    return found
+
+
 def _address_block_lines(
-    lines: list[tuple[str, float, float]], protect: str
+    lines: list[tuple[str, float, float]],
+    protect: str,
+    number_labels: dict[int, bool] | None = None,
 ) -> set[int]:
     """
     The lines of a multi-line address that should come off whole.
@@ -939,7 +1064,10 @@ def _address_block_lines(
 
     whole: set[int] = set()
     for position, index in enumerate(order):
-        if not _is_confirmed_address(lines[index][0])[0]:
+        confirmed = (number_labels or {}).get(index)
+        if confirmed is None:
+            confirmed = _is_confirmed_address(lines[index][0])[0]
+        if not confirmed:
             continue
         block = [position]
         above = position - 1
@@ -976,7 +1104,9 @@ def _is_known_places(text: str) -> bool:
     return bool(pieces) and all(PLACE_RE.fullmatch(p) for p in pieces)
 
 
-def _location_spans(text: str, protect: str, header: bool) -> list[tuple[int, int, str]]:
+def _location_spans(
+    text: str, protect: str, header: bool, labelled: bool | None = None
+) -> list[tuple[int, int, str]]:
     """
     The parts of a location line that identify where the candidate lives.
 
@@ -987,13 +1117,23 @@ def _location_spans(text: str, protect: str, header: bool) -> list[tuple[int, in
     `header` says whether the line sits in the top slice of page 1. A confirmed
     address is stripped anywhere on the CV; the weaker "looks like an address"
     shape is only trusted in the header, where a candidate's own address sits.
+
+    `labelled` is what the labels nearby said about a number on this line (see
+    _number_labels): False means it is marks or a date, so nothing goes.
     """
+    if labelled is False:
+        return []
     protected = _protected_spans(text, protect)
 
     def clashes(start: int, end: int) -> bool:
         return any(start < p_end and end > p_start for p_start, p_end in protected)
 
     confirmed, address_start = _is_confirmed_address(text)
+    if labelled:
+        confirmed = True
+        # A door number alone under an "Address" label: nothing else to keep.
+        if _is_lone_number(text) and not clashes(0, len(text)):
+            return [(0, len(text), "location")]
     if not confirmed and not (header and _looks_like_an_address(text)):
         if header and REDACT_CITY_AND_AREA:
             return [
@@ -1014,6 +1154,8 @@ def _location_spans(text: str, protect: str, header: bool) -> list[tuple[int, in
     label = ADDRESS_LABEL_RE.match(text) if confirmed else None
     if label:
         spans.append((label.start(), label.end(), "location"))
+        if _is_lone_number(text[label.end():]):
+            spans.append((label.end(), len(text), "location"))
 
     if "," in text:
         # An address is written in comma-separated pieces. Keep the ones that
@@ -1440,7 +1582,8 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
             )
             for text, spans in page_lines
         ]
-        address_block = _address_block_lines(geometry, protect)
+        number_labels = _number_labels(page_lines)
+        address_block = _address_block_lines(geometry, protect, number_labels)
         contact_links = _contact_links(page)
 
         line_hits: list[list[tuple[int, int, str]]] = []
@@ -1465,7 +1608,9 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
                 found.append((0, len(text), "location"))
             else:
                 in_header = REDACT_LOCATIONS_EVERYWHERE or line_top <= header_limit
-                found += _location_spans(text, protect, header=in_header)
+                found += _location_spans(
+                    text, protect, header=in_header, labelled=number_labels.get(number)
+                )
 
             # An email contains an @ and dots; the URL pattern can also claim
             # part of it. Emails win, so drop overlapping URL/phone hits.
