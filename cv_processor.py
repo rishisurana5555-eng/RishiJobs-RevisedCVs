@@ -224,10 +224,21 @@ SOCIAL_HANDLE_RE = re.compile(
 #: "ASP.NET", "Amazon.com"): an address of three or more parts
 #: (ishita-product.example.com, name.github.io), a domain with a path
 #: (behance.net/ishita), or a personal-site ending (.me, .dev, .site ...).
+#:
+#: The first two shapes must end in a real web ending, and a lone capital letter
+#: before it marks initials or a degree rather than an address: firm names
+#: ("M.K.Choudhari", "M.K.Co"), people ("S.K.Gupta") and degrees ("B.Tech/B.E",
+#: "B.Sc.IT", "M.Com/MBA") are written with dots and no spaces too.
 _LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+_WEB_ENDINGS = (
+    r"(?:com|net|org|edu|gov|info|biz|in|co|io|ai|me|dev|app|site|xyz|online|tech"
+    r"|store|blog|cloud|live|page|design|studio|art|link|bio|portfolio"
+    r"|uk|us|ca|au|nz|sg|ae|de|fr|eu|ly|gg|sh|to|tv|cc|ee)"
+)
+_NOT_INITIALS = r"(?-i:(?!(?:[A-Za-z0-9-]+\.)*[A-Z]\.))"
 BARE_SITE_RE = re.compile(
-    rf"(?<![@\w.-]){_LABEL}(?:\.{_LABEL})+\.[A-Za-z]{{2,}}(?:/[^\s|,;]*)?(?![\w@-])"
-    rf"|(?<![@\w.-]){_LABEL}\.[A-Za-z]{{2,}}/[^\s|,;]+"
+    rf"(?<![@\w.-]){_NOT_INITIALS}{_LABEL}(?:\.{_LABEL})+\.{_WEB_ENDINGS}(?:/[^\s|,;]*)?(?![\w@-])"
+    rf"|(?<![@\w.-]){_NOT_INITIALS}{_LABEL}\.{_WEB_ENDINGS}/[^\s|,;]+"
     rf"|(?<![@\w.-]){_LABEL}\.(?:me|dev|site|xyz|design|page|online|portfolio|studio|art|link|bio)\b(?:/[^\s|,;]*)?",
     re.IGNORECASE,
 )
