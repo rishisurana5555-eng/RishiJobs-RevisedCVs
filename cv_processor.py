@@ -160,6 +160,10 @@ MAX_CONTENT_GAP = 28.0
 #: to a page height to go back to one source page per sheet.
 SOURCE_PAGE_MIN_SPACE = 120.0
 
+#: How much of a word's box, top and bottom, is treated as empty line height
+#: rather than letters when choosing where a page break falls.
+WORD_BOX_INSET = 0.25
+
 #: The breathing space left between one source page's content and the next
 #: when the two share a sheet.
 SOURCE_PAGE_GAP = 18.0
@@ -369,6 +373,11 @@ BARE_CONTACT_LABEL_RE = re.compile(
 )
 
 
+#: "Add.:", the short way of writing "Address:". The punctuation is required,
+#: and it has to be the whole line, so the word "add" in a sentence is safe.
+SHORT_ADDRESS_LABEL_RE = re.compile(r"^[\s|•·\-–—]*addr?\s*[.:][\s.:|•·\-–—]*$", re.IGNORECASE)
+
+
 # ------------------------------------------------------------- location ----
 
 #: Personal location details are taken out of the CV's header block only - the
@@ -446,6 +455,11 @@ UK_POSTCODE_RE = re.compile(r"\b[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\b", re.IGNOREC
 #: of the address - but only on a line already established as one, since six
 #: digits on their own are just as likely to be a salary figure.
 PIN_CODE_RE = re.compile(r"\b\d{6}\b")
+
+#: The same PIN typed with a space, "395 007". The shape of an ordinary number
+#: too, so where it sits has to say PIN as well (see _spaced_pin_spans).
+SPACED_PIN_RE = re.compile(r"(?<![\d,.])[1-9]\d{2} \d{3}(?![\d,.]\d|\d)")
+SPACED_PIN_LEAD_RE = re.compile(r"(?:^|[,:\-–—]|\bpin)\s*$", re.IGNORECASE)
 
 #: A label that announces a location: "Address:", "Current Location -",
 #: "Permanent Address". A line opening with one is an address beyond doubt,
@@ -776,9 +790,29 @@ def _has_address_context(text: str) -> bool:
     )
 
 
+def _spaced_pin_spans(text: str) -> list[tuple[int, int]]:
+    """
+    Where a PIN typed as "395 007" sits on the line.
+
+    It has to close the address - nothing after it but place names - and follow
+    a place name, a comma or dash, or the word PIN, so "500 000 units" and
+    "budget of 500 000" stay.
+    """
+    spans = []
+    for match in SPACED_PIN_RE.finditer(text):
+        before = text[: match.start()].rstrip()
+        after = text[match.end() :].strip(" \t.,;)")
+        if after and not _is_known_places(after):
+            continue
+        place = next((m for m in PLACE_RE.finditer(before) if m.end() == len(before)), None)
+        if place or SPACED_PIN_LEAD_RE.search(before):
+            spans.append(match.span())
+    return spans
+
+
 def _has_address_words(text: str) -> bool:
     """A postcode or an unmistakable address word: proof no label can overturn."""
-    if re.search(r"\b\d{6}\b", text) or UK_POSTCODE_RE.search(text):
+    if re.search(r"\b\d{6}\b", text) or UK_POSTCODE_RE.search(text) or _spaced_pin_spans(text):
         return True
     return any(ADDRESS_STRONG_RE.search(piece) for piece in _pieces(text))
 
@@ -826,6 +860,8 @@ def _without_postcodes(piece: str) -> str:
     redacted separately, so it must not make the whole piece - city and all -
     look like an address detail.
     """
+    for start, end in reversed(_spaced_pin_spans(piece)):
+        piece = piece[:start] + " " + piece[end:]
     return PIN_CODE_RE.sub(" ", UK_POSTCODE_RE.sub(" ", piece))
 
 
@@ -1055,6 +1091,29 @@ PROFESSIONAL_HEADING_RE = re.compile(
 )
 SECTION_HEADING_MAX_WORDS = 4
 
+#: The professional sections whose entries are jobs or colleges, so an address
+#: under them is that employer's or college's, not where the candidate lives.
+WORK_HEADING_RE = re.compile(
+    r"\b(?:experience|employment|work\s+history|internships?|projects?|training"
+    r"|education|educational|qualifications?|academics?)\b",
+    re.IGNORECASE,
+)
+
+#: Sections that come after the work and say nothing about it. An address typed
+#: under one is the candidate's, so they end the section before them.
+NEUTRAL_HEADING_RE = re.compile(
+    r"^(?:declaration|hobbies|interests|languages?(?:\s+known)?|references?|strengths?)$",
+    re.IGNORECASE,
+)
+
+#: A label saying the address is the candidate's own. "Location" and "City" are
+#: left out: a job's entry uses those for the job's place.
+OWN_ADDRESS_LABEL_RE = re.compile(
+    r"^[\s|•·\-–—]*(?:(?:current|present|permanent|residential|residence|home|local"
+    r"|correspondence|mailing|postal)\s+)?(?:address(?:es)?|addr|add\.|residence|residing\s+at)\b",
+    re.IGNORECASE,
+)
+
 #: On a line in a professional section these name an employer or a college, so
 #: its address is not the candidate's. Beside a street word they do the same
 #: anywhere: "St. Xavier's College, Pune".
@@ -1099,26 +1158,48 @@ def _line_sections(
     carried: str | None,
 ) -> tuple[list[str | None], str | None]:
     """
-    "personal", "professional" or None for each line, and what the next page
-    starts in. A line belongs to the nearest heading above it in its column, so
-    each side of a two-column CV keeps its own section.
+    "personal", "work", "professional" or None for each line, and what the next
+    page starts in. A line belongs to the nearest heading above it in its column,
+    so each side of a two-column CV keeps its own section.
     """
     boxes = _line_boxes(page_lines)
-    headings: list[tuple[int, str]] = []
-    for number, (text, _spans) in enumerate(page_lines):
-        cleaned = text.strip(_NUMBER_EDGE)
-        if (
-            not cleaned
-            or ":" in cleaned
-            or re.search(r"\d", cleaned)
-            or len(cleaned.split()) > SECTION_HEADING_MAX_WORDS
-            or not _alone_on_row(number, boxes)
-        ):
-            continue
+
+    def heading_kind(cleaned: str) -> "str | None | bool":
+        """The section a heading opens; False when the line is not a heading."""
         if PERSONAL_HEADING_RE.match(cleaned):
-            headings.append((number, "personal"))
-        elif PROFESSIONAL_HEADING_RE.search(cleaned):
-            headings.append((number, "professional"))
+            return "personal"
+        if NEUTRAL_HEADING_RE.match(cleaned):
+            return None
+        if PROFESSIONAL_HEADING_RE.search(cleaned):
+            return "work" if WORK_HEADING_RE.search(cleaned) else "professional"
+        return False
+
+    def is_heading(text: str) -> bool:
+        cleaned = text.strip(_NUMBER_EDGE)
+        return bool(
+            cleaned
+            and ":" not in cleaned
+            and not re.search(r"\d", cleaned)
+            and len(cleaned.split()) <= SECTION_HEADING_MAX_WORDS
+            and heading_kind(cleaned) is not False
+        )
+
+    def stands_as_heading(number: int) -> bool:
+        """Alone on its row, or beside only other headings, as the columns' are."""
+        box = boxes[number]
+        return all(
+            other == number or other_box is None or not _same_row(box, other_box) or is_heading(page_lines[other][0])
+            for other, other_box in enumerate(boxes)
+        )
+
+    headings: list[tuple[int, str | None]] = []
+    for number, (text, _spans) in enumerate(page_lines):
+        if boxes[number] is None or not stands_as_heading(number):
+            continue
+        if SHORT_ADDRESS_LABEL_RE.match(text):
+            headings.append((number, "personal"))  # "Add.:" is "Address" written short
+        elif is_heading(text):
+            headings.append((number, heading_kind(text.strip(_NUMBER_EDGE))))
 
     sections: list[str | None] = []
     for number, box in enumerate(boxes):
@@ -1162,21 +1243,59 @@ def _followed_by_address(number: int, boxes: list[pymupdf.Rect | None], page_lin
     return False
 
 
+def _stands_alone_at_the_end(
+    number: int,
+    boxes: list[pymupdf.Rect | None],
+    page_lines: list[tuple[str, list[tuple[int, int, pymupdf.Rect]]]],
+    protect: str,
+) -> bool:
+    """
+    Whether a line is part of an address block closing the CV, cut off from the
+    entry above it: a home address typed after the last heading. An employer's
+    address sits against its job's lines, or has more of the CV after it.
+    """
+    box = boxes[number]
+    column = sorted(
+        (i for i, other in enumerate(boxes) if other is not None and (i == number or _same_column(box, other))),
+        key=lambda i: boxes[i].y0,
+    )
+    position = column.index(number)
+
+    def close(upper: int, lower: int) -> bool:
+        height = max(1.0, min(boxes[upper].height, boxes[lower].height))
+        return boxes[lower].y0 - boxes[upper].y1 <= height * ADDRESS_BLOCK_LINE_GAP
+
+    def part_of_address(line: int) -> bool:
+        return _continues_an_address(page_lines[line][0], protect)
+
+    for lower, upper in zip(column[position + 1 :], column[position:]):
+        if not close(upper, lower) or not part_of_address(lower):
+            return False
+    while position > 0 and close(column[position - 1], column[position]):
+        if not part_of_address(column[position - 1]):
+            return False
+        position -= 1
+    return True
+
+
 def _address_verdicts(
     page_lines: list[tuple[str, list[tuple[int, int, pymupdf.Rect]]]],
     sections: list[str | None],
     header_limit: float,
+    last_page: bool = True,
+    protect: str = "",
 ) -> dict[int, bool]:
     """
     Lines judged address (True) or not (False) from where they sit.
 
     Nearby labels come first (see _number_labels). With none, the section
     decides: under Personal Details or in the CV's header a number alone on its
-    row, or a line naming a street, is the candidate's address; under Experience
-    or Education a number is marks or a date, and an address beside an employer
-    or college is theirs. A postcode or a door plus a street is still removed in
-    a professional section unless it names an employer: an address typed after
-    the last heading has to go.
+    row, or a line naming a street, is the candidate's address. Under Experience
+    or Education a number is marks or a date, and an address belongs to the job
+    or college, so it stays, unless a label calls it the candidate's own or it
+    stands alone at the very end of the CV. Under other professional headings,
+    such as Skills, a postcode or a door plus a street is still removed unless
+    it names an employer.
     """
     verdicts = _number_labels(page_lines)
     boxes = _line_boxes(page_lines)
@@ -1185,6 +1304,31 @@ def _address_verdicts(
         if number in verdicts or box is None:
             continue
         section = sections[number]
+        if section == "work":
+            # "Address" as a line of its own opens a personal section; this is
+            # the label inside the line, or in the cell to its left.
+            labelled_own = bool(OWN_ADDRESS_LABEL_RE.match(text)) or any(
+                other_box is not None
+                and other != number
+                and _same_row(box, other_box)
+                and other_box.x1 <= box.x0
+                and (
+                    SHORT_ADDRESS_LABEL_RE.match(page_lines[other][0])
+                    or OWN_ADDRESS_LABEL_RE.match(page_lines[other][0])
+                    and len(page_lines[other][0].split()) <= SECTION_HEADING_MAX_WORDS
+                )
+                for other, other_box in enumerate(boxes)
+            )
+            if ORGANISATION_RE.search(text) or not (
+                labelled_own
+                or (
+                    last_page
+                    and _has_address_context(text)
+                    and _stands_alone_at_the_end(number, boxes, page_lines, protect)
+                )
+            ):
+                verdicts[number] = False
+            continue
         lone = _is_lone_number(text) and _alone_on_row(number, boxes)
         street = (
             bool(ADDRESS_WEAK_RE.search(text))
@@ -1259,6 +1403,7 @@ def _address_block_lines(
     lines: list[tuple[str, float, float]],
     protect: str,
     number_labels: dict[int, bool] | None = None,
+    boxes: list[pymupdf.Rect | None] | None = None,
 ) -> set[int]:
     """
     The lines of a multi-line address that should come off whole.
@@ -1274,12 +1419,19 @@ def _address_block_lines(
     to "Ahmedabad": the earlier lines are the door and the street however they
     are worded, and the last line is where the place name lives. A one-line
     address is left to the piece-by-piece rules, which already keep its tail.
+
+    A block only grows within its own column: on a two-column CV the line next
+    to an address in the other column is unrelated, usually work experience.
     """
     order = sorted(range(len(lines)), key=lambda i: (lines[i][1], i))
 
-    def joins(candidate: int, neighbour: int) -> bool:
-        text, top, bottom = lines[order[candidate]]
-        _n_text, n_top, n_bottom = lines[order[neighbour]]
+    def in_column(index: int, other: int) -> bool:
+        box, other_box = boxes[index] if boxes else None, boxes[other] if boxes else None
+        return box is None or other_box is None or _same_column(box, other_box)
+
+    def joins(column: list[int], candidate: int, neighbour: int) -> bool:
+        text, top, bottom = lines[column[candidate]]
+        _n_text, n_top, n_bottom = lines[column[neighbour]]
         height = max(1.0, min(bottom - top, n_bottom - n_top))
         gap = max(top, n_top) - min(bottom, n_bottom)
         if gap > height * ADDRESS_BLOCK_LINE_GAP:
@@ -1287,32 +1439,149 @@ def _address_block_lines(
         return _continues_an_address(text, protect)
 
     whole: set[int] = set()
-    for position, index in enumerate(order):
+    for index in order:
         confirmed = (number_labels or {}).get(index)
         if confirmed is None:
             confirmed = _is_confirmed_address(lines[index][0])[0]
         if not confirmed:
             continue
+        column = [other for other in order if other == index or in_column(index, other)]
+        position = column.index(index)
         block = [position]
         above = position - 1
         while above >= 0 and len(block) < ADDRESS_BLOCK_MAX_LINES:
-            if not joins(above, block[0]):
+            if not joins(column, above, block[0]):
                 break
             block.insert(0, above)
             above -= 1
         below = position + 1
-        while below < len(order) and len(block) < ADDRESS_BLOCK_MAX_LINES:
-            if not joins(below, block[-1]):
+        while below < len(column) and len(block) < ADDRESS_BLOCK_MAX_LINES:
+            if not joins(column, below, block[-1]):
                 break
             block.append(below)
             below += 1
         whole.update(
-            order[p]
+            column[p]
             for p in block[:-1]
-            if not _protected_spans(lines[order[p]][0], protect)
-            and not _is_known_places(lines[order[p]][0])
+            if not _protected_spans(lines[column[p]][0], protect)
+            and not _is_known_places(lines[column[p]][0])
         )
     return whole
+
+
+def _looks_like_a_street(text: str) -> bool:
+    """
+    Whether a line in another column reads as part of an address on its own:
+    a piece ending in a street word, a landmark, or a door number. A comma is
+    not enough, as "Tally, GST, TDS," has them too; nor is a street word partway
+    through, as in "Road Safety" or "Shop Floor management".
+    """
+    for piece in _pieces(text):
+        stripped = piece.strip(" \t.,;:|-–—/")
+        if ADDRESS_LANDMARK_RE.match(stripped) or _is_door_number(stripped):
+            return True
+        if any(m.end() == len(stripped) for m in ADDRESS_WEAK_RE.finditer(stripped)):
+            return True
+    return False
+
+
+def _address_across_columns(
+    page_lines: list[tuple[str, list[tuple[int, int, pymupdf.Rect]]]],
+    sections: list[str | None],
+    number_labels: dict[int, bool],
+    address_block: set[int],
+    protect: str,
+) -> set[int]:
+    """
+    Lines in another column that carry on an address, as when a table splits it
+    across cells: "17, Parixit Society," | "Ghod Dod Road," | "Surat - 395 007".
+
+    Sitting beside an address is not enough, since on a two-column CV work
+    experience sits there too. The line must also read as an address, or lie
+    between two parts of one on the same row. A work, education or skills
+    section never counts.
+    """
+    boxes = _line_boxes(page_lines)
+    known = {
+        n
+        for n, (text, _spans) in enumerate(page_lines)
+        if n in address_block
+        or number_labels.get(n)
+        or (number_labels.get(n) is None and _is_confirmed_address(text)[0])
+    }
+    labels = {
+        n
+        for n, (text, _spans) in enumerate(page_lines)
+        if SHORT_ADDRESS_LABEL_RE.match(text)
+        or (CONTACT_HEADING_RE.match(text) and ADDRESS_HEADING_RE.search(text))
+    }
+
+    def may_join(number: int) -> bool:
+        text = page_lines[number][0]
+        stripped = text.strip()
+        return not (
+            boxes[number] is None
+            or number in known
+            or number in labels
+            or number_labels.get(number) is False
+            or sections[number] in ("professional", "work")
+            or len(stripped.split()) > ADDRESS_MAX_WORDS_PER_LINE
+            or ORGANISATION_RE.search(text)
+            or DETAIL_ROW_RE.match(stripped)
+            or CONTACT_HEADING_RE.match(text)
+            or BARE_CONTACT_LABEL_RE.match(text)
+            or EMAIL_RE.search(text)
+            or _url_spans(text)
+            or any(True for _span in _phone_spans(text))
+            or _protected_spans(text, protect)
+            or _is_known_places(text)
+        )
+
+    def next_door(number: int, other: int) -> bool:
+        """Beside each other, in different columns, with nothing between them."""
+        box, other_box = boxes[number], boxes[other]
+        if other_box is None or _same_column(box, other_box):
+            return False
+        height = max(1.0, min(box.height, other_box.height))
+        if max(box.y0, other_box.y0) - min(box.y1, other_box.y1) > height * ADDRESS_BLOCK_LINE_GAP:
+            return False
+        left, right = min(box.x1, other_box.x1), max(box.x0, other_box.x0)
+        return not any(
+            third_box is not None
+            and third not in (number, other)
+            and third_box.x0 >= left
+            and third_box.x1 <= right
+            and (_same_row(box, third_box) or _same_row(other_box, third_box))
+            for third, third_box in enumerate(boxes)
+        )
+
+    def between_parts(number: int) -> bool:
+        """Parts of the address, or its label, on both sides along the row."""
+        box = boxes[number]
+        row = [
+            other
+            for other, other_box in enumerate(boxes)
+            if other != number
+            and (other in known or other in labels)
+            and other_box is not None
+            and _same_row(box, other_box)
+            and next_door(number, other)
+        ]
+        return any(boxes[n].x1 <= box.x0 for n in row) and any(boxes[n].x0 >= box.x1 for n in row)
+
+    found: set[int] = set()
+    grew = True
+    while grew:  # a part found here can be the neighbour of the next one along
+        grew = False
+        for number in range(len(page_lines)):
+            if not may_join(number):
+                continue
+            beside = any(next_door(number, other) for other in known)
+            if between_parts(number) or (beside and _looks_like_a_street(page_lines[number][0])):
+                known.add(number)
+                found.add(number)
+                grew = True
+    return found
 
 
 def _is_known_places(text: str) -> bool:
@@ -1372,6 +1641,7 @@ def _location_spans(
         for pattern in (UK_POSTCODE_RE, PIN_CODE_RE)
         for m in pattern.finditer(text)
     ]
+    spans += [(s, e, "location") for s, e in _spaced_pin_spans(text)]
 
     # The label goes with the address it introduced, the same way a bare
     # "Contact" heading goes once the details under it have gone.
@@ -1761,6 +2031,26 @@ def _values_on_row(
     return found
 
 
+def _value_below(number: int, boxes: list[pymupdf.Rect | None]) -> int | None:
+    """The line straight under a label in its column, as in a CV's sidebar."""
+    box = boxes[number]
+    if box is None:
+        return None
+    below = [
+        other
+        for other, other_box in enumerate(boxes)
+        if other_box is not None
+        and other != number
+        and other_box.y0 >= box.y0 + box.height * 0.5
+        and _same_column(box, other_box)
+    ]
+    if not below:
+        return None
+    nearest = min(below, key=lambda other: boxes[other].y0)
+    gap = boxes[nearest].y0 - box.y1
+    return nearest if gap <= box.height * ADDRESS_BLOCK_LINE_GAP else None
+
+
 def _survives(text: str, hits: list[tuple[int, int, str]]) -> bool:
     """Whether anything readable is left on a line once its hits are removed."""
     gone: set[int] = set()
@@ -1808,8 +2098,20 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
             for text, spans in page_lines
         ]
         sections, carried_section = _line_sections(page_lines, carried_section)
-        number_labels = _address_verdicts(page_lines, sections, header_limit)
-        address_block = _address_block_lines(geometry, protect, number_labels)
+        number_labels = _address_verdicts(
+            page_lines, sections, header_limit, page.number == doc.page_count - 1, protect
+        )
+        address_block = _address_block_lines(
+            geometry, protect, number_labels, _line_boxes(page_lines)
+        )
+        for number in _address_across_columns(
+            page_lines, sections, number_labels, address_block, protect
+        ):
+            text = page_lines[number][0]
+            if "," in text or ADDRESS_WEAK_RE.search(text):
+                number_labels[number] = True  # its place names, if any, stay
+            else:
+                address_block.add(number)
         contact_links = _contact_links(page)
 
         line_hits: list[list[tuple[int, int, str]]] = []
@@ -1862,10 +2164,12 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
         # Labels are judged once every detail is known, because in a table
         # ("Contact Number  : +91 ...") the label and its value are separate
         # lines of text on the same row.
+        boxes = _line_boxes(page_lines)
         for number, (text, _spans) in enumerate(page_lines):
             if _protected_spans(text, protect):
                 continue
             row = _values_on_row(number, geometry, page_lines)
+            below = _value_below(number, boxes)
             if CONTACT_HEADING_RE.match(text):
                 # A bare "Contact" / "Address" heading goes wherever it sits -
                 # it only ever introduced the details that have been removed.
@@ -1879,12 +2183,32 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
                     )
                 ):
                     line_hits[number].append((0, len(text), "heading"))
-            elif BARE_CONTACT_LABEL_RE.match(text) and any(
-                cat in ("email", "phone", "url")
-                for n in row
-                for _s, _e, cat in line_hits[n]
+            elif BARE_CONTACT_LABEL_RE.match(text) and (
+                any(
+                    cat in ("email", "phone", "url")
+                    for n in row
+                    for _s, _e, cat in line_hits[n]
+                )
+                # Or under it, but only once the whole detail has gone: this
+                # word can head anything, and "Email" can sit above "Email
+                # Marketing" in a list of skills.
+                or (
+                    below is not None
+                    and any(cat in ("email", "phone", "url") for _s, _e, cat in line_hits[below])
+                    and not _survives(page_lines[below][0], line_hits[below])
+                )
             ):
                 line_hits[number].append((0, len(text), "heading"))
+            elif SHORT_ADDRESS_LABEL_RE.match(text):
+                # As with "Address" above, it stays while the city beside it does.
+                beside_it = [n for n in row if any(c == "location" for _s, _e, c in line_hits[n])]
+                under_it = below is not None and any(
+                    cat == "location" for _s, _e, cat in line_hits[below]
+                )
+                if (beside_it and not any(_survives(page_lines[n][0], line_hits[n]) for n in beside_it)) or (
+                    not beside_it and under_it
+                ):
+                    line_hits[number].append((0, len(text), "heading"))
             elif ID_LABEL_ONLY_RE.match(text):
                 # "Passport No" in one column and its number in the next.
                 values = [
@@ -2612,12 +2936,15 @@ def _flow_page(
 
     for index, (segment_start, segment_end) in enumerate(segments):
         if layout.page is not None and index:
-            # Keep a run whole where it would otherwise be split for the sake
-            # of a few points, but only when it fits on a page of its own.
+            # Keep a run whole where it would otherwise be split, but only when
+            # it fits on a page of its own and little of this sheet is wasted.
+            # A run can be most of a page long, so moving it from higher up
+            # would leave the sheet nearly blank; that one splits between lines.
             scaled = (segment_end - segment_start) * scale
             if (
                 layout.out_y + gaps[index - 1] * scale + scaled > size.y1
                 and scaled <= fresh_available
+                and size.y1 - layout.out_y < SOURCE_PAGE_MIN_SPACE
             ):
                 layout.page = None
             else:
@@ -2765,6 +3092,33 @@ def _content_scale(size: pymupdf.Rect, content_top: float, used: float) -> float
     return fit if fit >= SHRINK_TOLERANCE else 1.0
 
 
+def _empty_row_above(src_page: pymupdf.Page, floor: float, limit: float, words: list) -> "float | None":
+    """
+    The lowest row between floor and limit with nothing printed across it.
+
+    Read from the rendered page, as a word's box says little about where its
+    letters are: fonts differ, and pictures and rules have no words at all. A
+    row counts as empty when it is identical to the rows either side, so a
+    coloured sidebar or tinted paper still leaves empty rows while a line of
+    text, which changes from row to row, does not.
+    """
+    zoom = 4
+    clip = pymupdf.Rect(src_page.rect.x0, floor, src_page.rect.x1, limit)
+    if clip.is_empty:
+        return None
+    pix = src_page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), colorspace=pymupdf.csGRAY, alpha=False, clip=clip)
+    samples, stride = pix.samples, pix.stride
+    rows = [samples[y * stride : (y + 1) * stride] for y in range(pix.height)]
+    for y in range(pix.height - 2, 0, -1):
+        if rows[y - 1] == rows[y] == rows[y + 1]:
+            at = (pix.y + y) / zoom
+            # Down the middle of a word is never a gap: a line of only tall
+            # strokes can look the same from one row to the next.
+            if floor <= at <= limit and not any(top < at < bottom for top, bottom in words):
+                return at
+    return None
+
+
 def _safe_split(src_page: pymupdf.Page, top: float, height: float) -> float:
     """
     Trim a band so it ends between two lines of text, never through one.
@@ -2773,17 +3127,26 @@ def _safe_split(src_page: pymupdf.Page, top: float, height: float) -> float:
     its top on one page and its bottom on the next.
     """
     limit = top + height
-    words = [w for w in src_page.get_text("words") if w[3] > top and w[1] < limit]
-    if not words:
-        return height
-
+    # A word's box is the font's full line height, taller than the letters. On
+    # tightly set lines the boxes touch or overlap, so only their middles count.
+    words = [
+        (w[1] + (w[3] - w[1]) * WORD_BOX_INSET, w[3] - (w[3] - w[1]) * WORD_BOX_INSET)
+        for w in src_page.get_text("words")
+        if w[3] > top and w[1] < limit
+    ]
     floor = top + height * 0.35  # never shave off more than this
+
+    empty = _empty_row_above(src_page, floor, limit, words)
+    if empty is not None:
+        return empty - top
+
+    # Nothing clearly empty, such as a picture behind the text: go by the words.
     boundary = limit
     for _attempt in range(200):
-        crossing = [w for w in words if w[1] < boundary - 0.5 < w[3]]
+        crossing = [word for word in words if word[0] < boundary < word[1]]
         if not crossing:
             break
-        highest = min(w[1] for w in crossing) - 0.5
+        highest = min(word[0] for word in crossing)
         if highest <= floor:
             return height  # too crowded to split cleanly; take the straight cut
         boundary = highest

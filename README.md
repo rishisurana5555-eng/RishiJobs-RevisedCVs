@@ -122,7 +122,7 @@ Each redaction is filled with the paper colour sampled from just around it, so o
 
 Deleting text leaves a hole exactly where it was, and a PDF does not reflow to close it. So the CV is placed as a series of **content runs** rather than in one piece: any vertical gap wider than `MAX_CONTENT_GAP` (28pt) is squeezed back down to it, which closes the hole a removed contact block leaves behind. Ordinary line and section spacing sits below that threshold and is reproduced exactly, so the CV's own rhythm is untouched.
 
-The same runs give page breaks somewhere sensible to land - a break falls between runs rather than through a line of text, and a run that would only just overflow is moved to the next page whole.
+The same runs give page breaks somewhere sensible to land - a break falls between runs rather than through a line of text, and a run that would overflow is moved to the next page whole only when less than `SOURCE_PAGE_MIN_SPACE` (120pt) of the sheet would be left empty. With more room than that it fills the sheet and splits between two lines, so a long run never leaves a nearly blank page behind it.
 
 The **recruiter note is required**, and its first letter is capitalised automatically.
 
@@ -174,6 +174,14 @@ Ahmedabad-380001.                ->  Ahmedabad
 ```
 
 A line that is nothing but known place names stays even when it is not the last - `E-202,AagamNavkarBldg. Sachin,` / `Surat` / `Gujarat` keeps `Surat` and `Gujarat`. Only whole pieces the place list recognises count, so `Raipur Gate` above still goes.
+
+**Only the candidate's own address comes off.** An address under Work Experience, Employment, Internships, Projects, Training or Education belongs to that job or college, so it stays whole, with its street and PIN. It still goes if a label calls it the candidate's own (`Address:`, `Permanent Address:`, `Add.:`), if it sits under Contact, Personal Details, Declaration, Hobbies or Languages, or if it is an address block standing alone at the very end of the CV, cut off from the job above it.
+
+An address only grows within its **own column**. On a two-column CV the lines beside it are unrelated, usually work experience, so they are never taken with it. A PIN typed with a space (`395 007`) counts as a PIN too, when it closes the address and follows a place name, a comma or dash, or the word PIN; `500 000 units` stays.
+
+An address split across **table cells** is still removed in full. A line in another column joins it only when it sits right beside the address with nothing between them and also reads as one: a piece ending in a street word, a landmark such as `Nr.` or `Opp.`, or a door number. A line lying between two parts of an address on the same row, or between its label and a part, joins too. A work, education or skills section never joins, and neither does a line that merely has commas, so `Tally, GST, TDS,` stays.
+
+A label on its own line goes once the detail on its row or **straight under it** has gone: `PHONE:`, `EMAIL:`, `LinkedIn:`, `Add.:`. It has to be the whole line and that detail has to be removed, so `Email` above `Email Marketing`, `Mobile` above `Android, iOS`, and labels such as `Date of Birth:` stay.
 
 The earlier lines are the door and the street however they happen to be worded - a locality name no keyword would ever catch - and the last line is where the place name lives. Lines only join a block when they are fragmentary: short, close by, and carrying a comma, a digit or a place name. A job title directly above the address has none of those, so it is not swallowed; a line carrying an email, a phone number or a URL is a contact line and never joins; and a `Label: value` row is recognised as a Personal Details entry, so `Date of Birth: 14 March 1988` and `Languages known------------English, Hindi` sitting under an address are left alone.
 
