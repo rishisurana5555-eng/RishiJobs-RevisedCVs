@@ -1598,7 +1598,11 @@ def _is_known_places(text: str) -> bool:
 
 
 def _location_spans(
-    text: str, protect: str, header: bool, labelled: bool | None = None
+    text: str,
+    protect: str,
+    header: bool,
+    labelled: bool | None = None,
+    beside_contacts: bool = False,
 ) -> list[tuple[int, int, str]]:
     """
     The parts of a location line that identify where the candidate lives.
@@ -1610,6 +1614,8 @@ def _location_spans(
     `header` says whether the line sits in the top slice of page 1. A confirmed
     address is stripped anywhere on the CV; the weaker "looks like an address"
     shape is only trusted in the header, where a candidate's own address sits.
+    `beside_contacts` says the line is in the block with the candidate's phone
+    and email; there that shape is enough to strip it like a confirmed address.
 
     `labelled` is what the labels nearby said about a number on this line (see
     _number_labels): False means it is marks or a date, so nothing goes.
@@ -1622,6 +1628,10 @@ def _location_spans(
         return any(start < p_end and end > p_start for p_start, p_end in protected)
 
     confirmed, address_start = _is_confirmed_address(text)
+    if beside_contacts and not confirmed and _looks_like_an_address(text):
+        # In the block with the candidate's own phone and email, a line shaped
+        # like an address is theirs: everything but the place names goes.
+        confirmed = True
     if labelled:
         confirmed = True
         # A door number alone under an "Address" label: nothing else to keep.
@@ -1843,6 +1853,32 @@ def _safe_icon_box(
     return box
 
 
+def _outermost(boxes: list[pymupdf.Rect]) -> list[pymupdf.Rect]:
+    """
+    The icon boxes not lying inside another one.
+
+    A phone icon is often a dark square with a white handset drawn on it, and
+    both pieces are found. The handset's box is filled with the colour around
+    it - the dark square - so on its own it would paint a dark patch back over
+    the cleaned spot. Only the outer box is redacted, filled from the paper.
+    """
+    def inside(box: pymupdf.Rect, other: pymupdf.Rect) -> bool:
+        area = box.get_area()
+        return area > 0 and (box & other).get_area() >= area * 0.9
+
+    kept: list[pymupdf.Rect] = []
+    for i, box in enumerate(boxes):
+        if any(
+            j != i
+            and inside(box, other)
+            and (other.get_area() > box.get_area() or (other.get_area() == box.get_area() and j < i))
+            for j, other in enumerate(boxes)
+        ):
+            continue
+        kept.append(box)
+    return kept
+
+
 #: A hyperlink that only ever leads to a way of contacting the candidate.
 CONTACT_URI_RE = re.compile(
     r"^\s*(?:mailto:|tel:|callto:|skype:|whatsapp:|sms:)"
@@ -2060,6 +2096,50 @@ def _survives(text: str, hits: list[tuple[int, int, str]]) -> bool:
     return any(ch.isalnum() for i, ch in enumerate(text) if i not in gone)
 
 
+#: How far a line may sit from a phone or email line, as a multiple of its own
+#: height, and still belong to the same block of contact details.
+CONTACT_BLOCK_LINE_GAP = 2.5
+
+
+def _contact_block_lines(
+    page_lines: list[tuple[str, list[tuple[int, int, pymupdf.Rect]]]],
+    sections: list[str | None],
+) -> set[int]:
+    """
+    Lines sitting in the same block as the candidate's phone or email.
+
+    A sidebar under a large photo puts the contact block well below the top
+    slice of page 1, so "Shubham Residency, Surat" under the phone and email
+    would never be read as the candidate's address. Beside their own phone and
+    email it is, wherever the block sits. Lines in a work or education section,
+    or naming an employer or college, are never taken in.
+    """
+    boxes = _line_boxes(page_lines)
+    contact = [
+        n
+        for n, (text, _spans) in enumerate(page_lines)
+        if boxes[n] is not None
+        and sections[n] not in ("work", "professional")
+        and (EMAIL_RE.search(text) or any(True for _ in _phone_spans(text)))
+    ]
+    block = set(contact)
+    queue = list(contact)
+    while queue:
+        anchor = boxes[queue.pop()]
+        for n, box in enumerate(boxes):
+            if n in block or box is None or not _same_column(anchor, box):
+                continue
+            if sections[n] in ("work", "professional"):
+                continue
+            if ORGANISATION_RE.search(page_lines[n][0]):
+                continue
+            reach = CONTACT_BLOCK_LINE_GAP * min(anchor.height, box.height)
+            if max(box.y0 - anchor.y1, anchor.y0 - box.y1) <= reach:
+                block.add(n)
+                queue.append(n)
+    return block
+
+
 def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> RedactionReport:
     """
     Delete contact and personal location details from every page, in place.
@@ -2113,6 +2193,7 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
             else:
                 address_block.add(number)
         contact_links = _contact_links(page)
+        contact_block = _contact_block_lines(page_lines, sections)
 
         line_hits: list[list[tuple[int, int, str]]] = []
         for number, (text, spans) in enumerate(page_lines):
@@ -2148,7 +2229,11 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
             else:
                 in_header = REDACT_LOCATIONS_EVERYWHERE or line_top <= header_limit
                 found += _location_spans(
-                    text, protect, header=in_header, labelled=number_labels.get(number)
+                    text,
+                    protect,
+                    header=in_header,
+                    labelled=number_labels.get(number),
+                    beside_contacts=number in contact_block,
                 )
 
             # An email contains an @ and dots; the URL pattern can also claim
@@ -2250,9 +2335,9 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
             and not _mostly_covered(rect, targets)
             and not _mostly_covered(rect, cores)
         ]
-        icons = [
-            box for box in (_safe_icon_box(core, keepers) for core in cores) if box
-        ]
+        icons = _outermost(
+            [box for box in (_safe_icon_box(core, keepers) for core in cores) if box]
+        )
 
         for rect in targets:
             # Filled with the surrounding paper colour rather than black bars,
