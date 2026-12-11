@@ -541,6 +541,7 @@ CATEGORY_LABELS = {
     "url": "LinkedIn / web profiles / personal sites",
     "location": "Address / location",
     "heading": "Contact headings",
+    "photo": "Photo",
 }
 
 
@@ -2140,6 +2141,89 @@ def _contact_block_lines(
     return block
 
 
+#: A candidate's photograph: a raster picture on page 1, in the top half,
+#: bigger than an icon, narrower than half the page, roughly portrait or
+#: square, and with the many colours of a photo rather than a logo's few.
+PHOTO_MIN_SIZE = 45.0
+PHOTO_MAX_WIDTH_RATIO = 0.45
+PHOTO_MAX_HEIGHT_RATIO = 0.4
+PHOTO_TOP_RATIO = 0.5
+PHOTO_ASPECT = (0.6, 2.0)  # height / width
+PHOTO_MIN_COLOURS = 120
+PHOTO_MIN_GREYS = 60
+
+
+def _looks_photographic(doc: pymupdf.Document, xref: int) -> bool:
+    """Whether the picture has a photo's spread of colours, not a logo's few."""
+    try:
+        pix = pymupdf.Pixmap(doc, xref)
+        if pix.colorspace is None:
+            return False
+        if pix.colorspace.n not in (1, 3):
+            pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+        if pix.alpha:
+            pix = pymupdf.Pixmap(pix, 0)
+        while pix.width > 96 or pix.height > 96:
+            pix.shrink(1)
+    except Exception:  # unreadable picture: leave it alone
+        return False
+    n = pix.n
+    data = pix.samples
+    if n == 1:
+        return len(set(data)) >= PHOTO_MIN_GREYS
+    colours = {
+        (data[i] & 0xF0, data[i + 1] & 0xF0, data[i + 2] & 0xF0)
+        for i in range(0, len(data) - 2, n)
+    }
+    return len(colours) >= PHOTO_MIN_COLOURS
+
+
+def _remove_photo(page: pymupdf.Page, report: "RedactionReport") -> None:
+    """
+    Take the candidate's photograph off page 1.
+
+    The picture itself is swapped for a transparent one, so nothing is painted
+    over the text around it and no box is left where it was.
+    """
+    if page.number != 0:
+        return
+    area = page.rect
+    try:
+        images = page.get_images(full=True)
+    except Exception:
+        return
+    for image in images:
+        xref = image[0]
+        try:
+            rects = page.get_image_rects(xref)
+        except Exception:  # image geometry is best-effort only
+            continue
+        is_photo = False
+        for rect in rects:
+            rect = rect & area
+            if rect.is_empty:
+                continue
+            width, height = rect.width, rect.height
+            if width < PHOTO_MIN_SIZE or height < PHOTO_MIN_SIZE:
+                continue
+            if width > area.width * PHOTO_MAX_WIDTH_RATIO:
+                continue
+            if height > area.height * PHOTO_MAX_HEIGHT_RATIO:
+                continue
+            if not PHOTO_ASPECT[0] <= height / width <= PHOTO_ASPECT[1]:
+                continue
+            if rect.y0 > area.height * PHOTO_TOP_RATIO:
+                continue
+            is_photo = True
+            break
+        if is_photo and _looks_photographic(page.parent, xref):
+            try:
+                page.delete_image(xref)
+                report.add("photo", "Candidate photo")
+            except Exception:
+                pass
+
+
 def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> RedactionReport:
     """
     Delete contact and personal location details from every page, in place.
@@ -2356,6 +2440,8 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
             for rect in icons:
                 page.add_redact_annot(rect, fill=_rect_background(snapshot, rect, page_bg))
             page.apply_redactions(**_ICON_REDACT_OPTIONS)
+
+        _remove_photo(page, report)
 
         # Hyperlinks survive text redaction - a mailto: or LinkedIn href would
         # otherwise still be sitting in the file.
