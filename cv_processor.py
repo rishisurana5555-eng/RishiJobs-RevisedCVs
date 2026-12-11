@@ -2198,7 +2198,7 @@ def _remove_photo(page: pymupdf.Page, report: "RedactionReport") -> None:
             rects = page.get_image_rects(xref)
         except Exception:  # image geometry is best-effort only
             continue
-        is_photo = False
+        photo_rect = None
         for rect in rects:
             rect = rect & area
             if rect.is_empty:
@@ -2214,14 +2214,65 @@ def _remove_photo(page: pymupdf.Page, report: "RedactionReport") -> None:
                 continue
             if rect.y0 > area.height * PHOTO_TOP_RATIO:
                 continue
-            is_photo = True
+            photo_rect = rect
             break
-        if is_photo and _looks_photographic(page.parent, xref):
+        if photo_rect is not None and _looks_photographic(page.parent, xref):
             try:
                 page.delete_image(xref)
                 report.add("photo", "Candidate photo")
             except Exception:
-                pass
+                continue
+            _remove_photo_frame(page, photo_rect)
+
+
+#: How far a frame or ring may reach beyond the photo it surrounds.
+PHOTO_FRAME_MARGIN = 16.0
+
+
+def _remove_photo_frame(page: pymupdf.Page, photo: pymupdf.Rect) -> None:
+    """
+    Take away the border, ring or shadow drawn around a removed photo.
+
+    A frame is vector art centred on the photo and about its size - a box or
+    circle outline, or the coloured disc behind a round picture. Anything much
+    bigger, such as a sidebar's background, is left alone, and so is the text.
+    """
+    middle = pymupdf.Point((photo.x0 + photo.x1) / 2, (photo.y0 + photo.y1) / 2)
+    box = pymupdf.Rect(photo)
+    stroke = 0.0
+    found = False
+    try:
+        drawings = page.get_drawings()
+    except Exception:
+        return
+    for drawing in drawings:
+        rect = drawing.get("rect")
+        if not rect or rect.is_empty or not rect.contains(middle):
+            continue
+        if rect.width > photo.width + 2 * PHOTO_FRAME_MARGIN:
+            continue
+        if rect.height > photo.height + 2 * PHOTO_FRAME_MARGIN:
+            continue
+        if rect.width < photo.width * 0.6 or rect.height < photo.height * 0.6:
+            continue
+        box |= rect
+        stroke = max(stroke, float(drawing.get("width") or 0))
+        found = True
+    if not found:
+        return
+    # MuPDF judges an outline as reaching ten times its thickness past its
+    # path (the miter limit), so a ring is only "covered" with that much room.
+    # Only art lying wholly inside the box goes; text always stays.
+    pad = 2 + 10 * stroke
+    box = pymupdf.Rect(box.x0 - pad, box.y0 - pad, box.x1 + pad, box.y1 + pad)
+    page.add_redact_annot(box, fill=False)
+    options: dict = {
+        "images": pymupdf.PDF_REDACT_IMAGE_NONE,
+        "graphics": getattr(pymupdf, "PDF_REDACT_LINE_ART_REMOVE_IF_COVERED", 1),
+    }
+    if hasattr(pymupdf, "PDF_REDACT_TEXT_NONE"):
+        options["text"] = pymupdf.PDF_REDACT_TEXT_NONE
+    page.apply_redactions(**options)
 
 
 def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> RedactionReport:
