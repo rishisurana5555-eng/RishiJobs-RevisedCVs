@@ -158,6 +158,8 @@ Labels are judged by **row**, because a Personal Details table (`Address   : E-2
 
 It is written as a **keep** test rather than a remove test, which is what makes that "everything else" hold: on a line already established as an address, a piece is kept only when it names nothing but a place - no digits, no street or building word, five words or fewer. Anything unrecognised is treated as a detail of where the candidate lives and goes.
 
+**Housing societies** are recognised by the word their name ends in - Heights, Park, Enclave, Greens, Homes, Garden, Complex, "Green City" and so on (`SOCIETY_RE`) - so `Samrat Green City, Kadodara, Surat 394327` becomes `Kadodara, Surat`. Areas named the same way, such as Koregaon Park or Safdarjung Enclave, are listed in `AREA_NAMED_LIKE_SOCIETY_RE` and stay; add to that list when a CV loses one. An area run straight on from the building (`Royal Heights Vesu`), or on the next line, stays too.
+
 A line has to earn that treatment, because the top of page 1 is also where a professional summary lives. Two things qualify it:
 
 - **A confirmed address** - one that announces itself with an `Address:` / `Current Location:` label, or carries unmistakable structure (a door, flat or plot number, a postcode or a PIN). These are stripped back to their place names **wherever they sit on the CV**, because a "Personal Details" block at the foot of a CV is every bit as identifying as one in the header.

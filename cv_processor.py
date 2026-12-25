@@ -422,6 +422,40 @@ ADDRESS_WEAK_RE = re.compile(
     re.IGNORECASE,
 )
 
+#: Words a housing society's name ends in: "Royal Heights", "Samrat Green City".
+#: Read only on a line already known to be the candidate's address (or beside
+#: their phone and email), as "Park" and "Homes" are ordinary words elsewhere.
+#: "City" counts only in a society's style of name, so "Surat City" stays.
+SOCIETY_RE = re.compile(
+    r"\b(?:heights?|parks?|enclave|greens|homes|gardens?|residences?|complex"
+    r"|bungalows?|bunglows?|row\s*houses?|mansions?|palace|niwas|bhawan|bhuvan"
+    r"|sadan|kutir|chawl|c\.?h\.?s\.?"
+    r"|(?:green|royal|golden|silver|crystal|pearl|galaxy)\s+city)(?!\w)",
+    re.IGNORECASE,
+)
+
+#: Areas whose names end in one of those words. They are where the candidate
+#: lives, not the society, so they stay. Add to this list when a CV loses one.
+#: "Green Park" is the Delhi area only when no name comes before it.
+AREA_NAMED_LIKE_SOCIETY_RE = re.compile(
+    r"\b(?:(?:koregaon|shivaji|raja|chittaranjan|c\.?\s?r\.?|jodhpur|bhakti|rajendra"
+    r"|mansarovar|jeevan|arjun|uday|ashok|deshbandhu|nehru|knowledge|tech|technology"
+    r"|i\.?t\.?|software|business|industrial|science|(?<![A-Za-z]\s)green)\s+park"
+    r"|(?:safdarjung|vasant|mahavir|sarvodaya|panchsheel|hauz\s+khas|shivalik"
+    r"|gulmohar|press|greater\s+kailash|ashoka|rajdhani|palam)\s+enclave"
+    r"|(?:rajouri|tagore|dilshad|shalimar)\s+garden"
+    r"|(?:bandra\s+kurla|lokhandwala)\s+complex)\b",
+    re.IGNORECASE,
+)
+
+#: What follows a building's name and still belongs to it: "Royal Heights Wing
+#: A". Anything else after the name is the area, as in "Royal Heights Vesu".
+BUILDING_TAIL_RE = re.compile(
+    r"\d|\b(?:near|nr|opp|opposite|behind|beside|next|wing|phase|part|gate|side"
+    r"|building|house|tower|sector|no|number|[a-z]|i{2,3})\b",
+    re.IGNORECASE,
+)
+
 #: How an address points at a door without naming a street.
 ADDRESS_LANDMARK_RE = re.compile(
     r"^(?:near|nr\.?|opp\.?|opposite|behind|beside|next\s+to)\b", re.IGNORECASE
@@ -866,6 +900,63 @@ def _without_postcodes(piece: str) -> str:
     return PIN_CODE_RE.sub(" ", UK_POSTCODE_RE.sub(" ", piece))
 
 
+def _society_matches(text: str) -> "list[re.Match[str]]":
+    """Society words on the line, leaving out areas named like one."""
+    areas = [m.span() for m in AREA_NAMED_LIKE_SOCIETY_RE.finditer(text)]
+    return [
+        m
+        for m in SOCIETY_RE.finditer(text)
+        if not any(m.start() < end and m.end() > start for start, end in areas)
+    ]
+
+
+def _area_after_building(piece: str) -> int:
+    """
+    Where the area starts in a piece that runs it straight on from the building,
+    as in "Royal Heights Vesu". The piece's length when there is none.
+    """
+    if ADDRESS_STRONG_RE.search(piece):
+        return len(piece)
+    matches = list(ADDRESS_WEAK_RE.finditer(piece)) + _society_matches(piece)
+    if not matches:
+        return len(piece)
+    end = max(m.end() for m in matches)
+    tail = _without_postcodes(piece[end:]).strip(" \t.,;:|-–—/()")
+    if len(tail) < 3 or BUILDING_TAIL_RE.search(tail):
+        return len(piece)
+    return end
+
+
+def _names_a_building(text: str) -> bool:
+    return bool(
+        ADDRESS_STRONG_RE.search(text) or ADDRESS_WEAK_RE.search(text) or _society_matches(text)
+    )
+
+
+def _is_area(piece: str) -> bool:
+    """Whether a piece coming after the building's name is the area."""
+    stripped = piece.strip(" \t.,;:|-–—/()")
+    return len(stripped) >= 3 and _names_only_a_place(stripped) and not BUILDING_TAIL_RE.search(stripped)
+
+
+def _area_on_upper_line(text: str) -> int:
+    """
+    Where the area starts on an upper line of an address, as in "12, Royal
+    Heights, Vesu," above "Surat 395007". The line's length when every piece
+    after the building is not plainly an area: then the whole line goes.
+    """
+    cursor, start = 0, None
+    for piece in _pieces(text):
+        if _names_a_building(piece):
+            area = _area_after_building(piece)
+            start = cursor + (area if area < len(piece) else len(piece) + 1)
+        cursor += len(piece) + 1
+    if start is None or start >= len(text):
+        return len(text)
+    rest = [piece for piece in _pieces(text[start:]) if piece.strip(" \t.,;:|-–—/")]
+    return start if rest and all(_is_area(piece) for piece in rest) else len(text)
+
+
 def _names_only_a_place(piece: str) -> bool:
     """
     Whether a piece of an address line carries nothing but a place name.
@@ -885,6 +976,8 @@ def _names_only_a_place(piece: str) -> bool:
         return False  # a door, flat, floor, plot or sector number
     if ADDRESS_STRONG_RE.search(stripped) or ADDRESS_WEAK_RE.search(stripped):
         return False  # names a street or a building
+    if _society_matches(stripped):
+        return False  # names a housing society
     if ADDRESS_LANDMARK_RE.match(stripped):
         return False  # "Near Bus Stand": how to find the door
     return True
@@ -912,6 +1005,7 @@ def _is_confirmed_address(text: str) -> tuple[bool, int]:
             PLACE_RE.search(remainder)
             or _has_address_context(remainder)
             or _is_lone_number(remainder)
+            or _society_matches(remainder)
         ):
             return True, label.start()
     return _has_address_context(text), 0
@@ -1279,6 +1373,23 @@ def _stands_alone_at_the_end(
     return True
 
 
+def _address_label_on_row(number: int, boxes: list[pymupdf.Rect | None], page_lines) -> bool:
+    """Whether the cell to the left of a line is the candidate's "Address" label."""
+    box = boxes[number]
+    return any(
+        other_box is not None
+        and other != number
+        and _same_row(box, other_box)
+        and other_box.x1 <= box.x0
+        and bool(
+            SHORT_ADDRESS_LABEL_RE.match(page_lines[other][0])
+            or OWN_ADDRESS_LABEL_RE.match(page_lines[other][0])
+            and len(page_lines[other][0].split()) <= SECTION_HEADING_MAX_WORDS
+        )
+        for other, other_box in enumerate(boxes)
+    )
+
+
 def _address_verdicts(
     page_lines: list[tuple[str, list[tuple[int, int, pymupdf.Rect]]]],
     sections: list[str | None],
@@ -1308,17 +1419,8 @@ def _address_verdicts(
         if section == "work":
             # "Address" as a line of its own opens a personal section; this is
             # the label inside the line, or in the cell to its left.
-            labelled_own = bool(OWN_ADDRESS_LABEL_RE.match(text)) or any(
-                other_box is not None
-                and other != number
-                and _same_row(box, other_box)
-                and other_box.x1 <= box.x0
-                and (
-                    SHORT_ADDRESS_LABEL_RE.match(page_lines[other][0])
-                    or OWN_ADDRESS_LABEL_RE.match(page_lines[other][0])
-                    and len(page_lines[other][0].split()) <= SECTION_HEADING_MAX_WORDS
-                )
-                for other, other_box in enumerate(boxes)
+            labelled_own = bool(OWN_ADDRESS_LABEL_RE.match(text)) or _address_label_on_row(
+                number, boxes, page_lines
             )
             if ORGANISATION_RE.search(text) or not (
                 labelled_own
@@ -1344,12 +1446,28 @@ def _address_verdicts(
             elif door and not _has_address_words(text) and not ADDRESS_WEAK_RE.search(text):
                 verdicts[number] = False
         elif section == "personal":
-            if lone or street:
+            society = (
+                bool(_society_matches(text))
+                and ("," in text or bool(PLACE_RE.search(text)))
+                and not ORGANISATION_RE.search(text)
+                and not DETAIL_ROW_RE.match(text.strip())
+                and len(text.split()) <= ADDRESS_MAX_WORDS_PER_LINE
+            )
+            if lone or street or society:
                 verdicts[number] = True
         elif box.y0 <= header_limit:
             if lone or (street and ("," in text or PLACE_RE.search(text))):
                 verdicts[number] = True
         elif lone and _followed_by_address(number, boxes, page_lines):
+            verdicts[number] = True
+        # A table cell beside "Address", whichever section its column falls in.
+        if (
+            number not in verdicts
+            and (_society_matches(text) or ADDRESS_WEAK_RE.search(text))
+            and not ORGANISATION_RE.search(text)
+            and len(text.split()) <= ADDRESS_MAX_WORDS_PER_LINE
+            and _address_label_on_row(number, boxes, page_lines)
+        ):
             verdicts[number] = True
     return verdicts
 
@@ -1461,12 +1579,14 @@ def _address_block_lines(
                 break
             block.append(below)
             below += 1
-        whole.update(
-            column[p]
-            for p in block[:-1]
-            if not _protected_spans(lines[column[p]][0], protect)
-            and not _is_known_places(lines[column[p]][0])
-        )
+        after_building = False
+        for p in block[:-1]:
+            text = lines[column[p]][0]
+            # A line of its own under the building's name is the area.
+            area = after_building and all(_is_area(piece) for piece in _pieces(text) if piece.strip())
+            after_building = after_building or _names_a_building(text)
+            if not area and not _protected_spans(text, protect) and not _is_known_places(text):
+                whole.add(column[p])
     return whole
 
 
@@ -1481,7 +1601,8 @@ def _looks_like_a_street(text: str) -> bool:
         stripped = piece.strip(" \t.,;:|-–—/")
         if ADDRESS_LANDMARK_RE.match(stripped) or _is_door_number(stripped):
             return True
-        if any(m.end() == len(stripped) for m in ADDRESS_WEAK_RE.finditer(stripped)):
+        named = list(ADDRESS_WEAK_RE.finditer(stripped)) + _society_matches(stripped)
+        if any(m.end() == len(stripped) for m in named):
             return True
     return False
 
@@ -1679,10 +1800,12 @@ def _location_spans(
             # one, everything that is not a place name goes.
             if loose and not _is_address_piece(stripped, context):
                 continue
+            # "Royal Heights Vesu": the society goes, the area after it stays.
+            area = _area_after_building(piece.rstrip())
             spans.append(
                 (
                     start + (len(piece) - len(piece.lstrip())),
-                    end - (len(piece) - len(piece.rstrip())),
+                    start + area,
                     "location",
                 )
             )
@@ -1692,7 +1815,7 @@ def _location_spans(
         # building word, which leaves the area and city that follow it.
         matches = list(ADDRESS_STRONG_RE.finditer(text)) + list(
             ADDRESS_WEAK_RE.finditer(text)
-        )
+        ) + _society_matches(text)
         if matches:
             spans.append((address_start, max(m.end() for m in matches), "location"))
 
@@ -2359,8 +2482,9 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
 
             if number in address_block:
                 # A street or door line of a multi-line address: nothing on it
-                # is the city, so the whole line goes.
-                found.append((0, len(text), "location"))
+                # is the city, so the whole line goes, but for an area written
+                # after the building's name.
+                found.append((0, _area_on_upper_line(text), "location"))
             else:
                 in_header = REDACT_LOCATIONS_EVERYWHERE or line_top <= header_limit
                 found += _location_spans(
