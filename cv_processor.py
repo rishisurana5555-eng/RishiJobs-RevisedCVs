@@ -257,6 +257,7 @@ _COUNTRY_DOMAIN_RE = re.compile(
 #: introduces. The address has to look like one, so "Portfolio: 12 projects"
 #: is left alone.
 LABELLED_SITE_RE = re.compile(
+    r"(?:(?:professional|personal|online|my)\s+)?"
     r"(?:portfolio|website|web\s*site|personal\s*(?:web\s*)?site|blog|web)"
     r"\s*[:\-–—]\s*(?:https?://)?[^\s|,;]*[A-Za-z0-9]\.[A-Za-z]{2,}[^\s|,;]*",
     re.IGNORECASE,
@@ -316,6 +317,9 @@ PHONE_RE = re.compile(
     r"(?:\(\d{1,5}\)[\s.\-]?)?"
     r"\d[\d\s.\-]{7,16}\d"
 )
+
+#: A country or area code written just before the number, in brackets or with a +.
+COUNTRY_CODE_RE = re.compile(r"(?:[(\[]\s*\+?\s*\d{1,5}\s*[)\]]|\+\s*\d{1,3})[\s.\-/]*$")
 
 PHONE_LABEL_RE = re.compile(
     r"\b(?:tel|telephone|phone|mob|mobile|cell|contact|whatsapp|ph|alt|alternate"
@@ -615,22 +619,26 @@ class RedactionReport:
 
 
 def _sample(pix: pymupdf.Pixmap, points: Iterable[tuple[int, int]]) -> tuple[float, float, float] | None:
-    """Modal colour of the given pixels, quantised so anti-aliasing groups up."""
+    """
+    Modal colour of the given pixels, quantised so anti-aliasing groups up.
+
+    The exact colour is returned, not the rounded one: white rounded down to
+    252 left faint grey patches on the page.
+    """
     counts: Counter = Counter()
+    exact: dict[tuple[int, int, int], Counter] = {}
     n = pix.n
+    samples = pix.samples  # read once: every use of it copies the whole picture
     for x, y in points:
         if 0 <= x < pix.width and 0 <= y < pix.height:
             idx = (y * pix.width + x) * n
-            counts[
-                (
-                    pix.samples[idx] & 0xFC,
-                    pix.samples[idx + 1] & 0xFC,
-                    pix.samples[idx + 2] & 0xFC,
-                )
-            ] += 1
+            colour = (samples[idx], samples[idx + 1], samples[idx + 2])
+            group = (colour[0] & 0xFC, colour[1] & 0xFC, colour[2] & 0xFC)
+            counts[group] += 1
+            exact.setdefault(group, Counter())[colour] += 1
     if not counts:
         return None
-    r, g, b = counts.most_common(1)[0][0]
+    r, g, b = exact[counts.most_common(1)[0][0]].most_common(1)[0][0]
     return (r / 255, g / 255, b / 255)
 
 
@@ -670,7 +678,9 @@ def _phone_spans(text: str) -> Iterable[tuple[int, int]]:
         if all(YEAR_RE.match(group) for group in re.split(r"[\s.\-]+", match.group())):
             continue
         if PHONE_MIN_DIGITS <= digits <= PHONE_MAX_DIGITS:
-            yield match.span()
+            # "(+91) 98250 12345": the bracketed country code is part of it.
+            code = COUNTRY_CODE_RE.search(text, 0, match.start())
+            yield (code.start() if code else match.start()), match.end()
     # A number partly hidden with x's or stars ("94xxx45xxx") still goes.
     for match in MASKED_PHONE_RE.finditer(text):
         shown = re.sub(r"[\s.\-()+]", "", match.group())
@@ -1859,7 +1869,7 @@ ICON_FONT_RE = re.compile(
 #: Characters that render as a bullet, a dash or a tick rather than a contact
 #: icon. Separators are already swallowed with the text beside them, and these
 #: must not pull an innocent line into the icon pass.
-_NOT_ICON_CHARS = set("•·∙‣⁃–—‐‑‒―▪▫●◦○■□★☆✓✔✗✘→⇒»«※")
+_NOT_ICON_CHARS = set("•·∙‣⁃–—‐‑‒―▪▫●◦○■□★☆✓✔✗✘→⇒»«※\uf0b7")
 
 
 def _is_icon_glyph(char: str, font: str) -> bool:
@@ -1889,6 +1899,102 @@ def _is_icon_glyph(char: str, font: str) -> bool:
     )
 
 
+def _is_unmapped(char: str) -> bool:
+    """A glyph the PDF gives no readable character for."""
+    code = ord(char) if char else 0
+    return (
+        code < 0x20
+        or 0x7F <= code <= 0x9F
+        or 0xE000 <= code <= 0xF8FF
+        or 0xF0000 <= code <= 0x10FFFD
+        or code == 0xFFFD
+    )
+
+
+def _touching_runs(chars: list[tuple[str, str, pymupdf.Rect]]) -> list[list[int]]:
+    """The page's characters grouped into words, by the space between them."""
+    runs: list[list[int]] = []
+    last: "tuple[str, pymupdf.Rect] | None" = None
+    for i, (letter, font, rect) in enumerate(chars):
+        if letter.isspace():
+            last = None
+            continue
+        if (
+            last is not None
+            and last[0] == font
+            and min(rect.y1, last[1].y1) - max(rect.y0, last[1].y0) > 0.5 * min(rect.height, last[1].height)
+            and abs(rect.x0 - last[1].x1) <= max(1.0, rect.height * CHAR_WORD_GAP_RATIO)
+        ):
+            runs[-1].append(i)
+        else:
+            runs.append([i])
+        last = (font, rect)
+    return runs
+
+
+def _unreadable_letters(
+    chars: list[tuple[str, str, pymupdf.Rect]],
+    runs: list[list[int]],
+    targets: list[pymupdf.Rect],
+) -> set[int]:
+    """
+    Glyphs with no readable character that are letters of a word, not icons.
+
+    A name set in small capitals often uses special letter shapes the PDF has
+    no character for. They look just like an icon font's glyphs, and sitting
+    right above the phone and email they were taken out: "Sonam Sharma" came
+    out as "Son  Sh m". A letter touches the rest of its word in the same font;
+    an icon stands on its own, or against a detail that is going.
+    """
+    letters: set[int] = set()
+    for run in runs:
+        if ICON_FONT_RE.search(chars[run[0]][1] or ""):
+            continue
+        odd = [i for i in run if _is_unmapped(chars[i][0]) and chars[i][0] not in _NOT_ICON_CHARS]
+        if not odd:
+            continue
+        plain = [i for i in run if chars[i][0].isalnum()]
+        staying = [i for i in plain if not _mostly_covered(chars[i][2], targets)]
+        if staying or (not plain and len(odd) >= 3):
+            letters.update(odd)
+    return letters
+
+
+def _outlined_lettering(rects: list[pymupdf.Rect]) -> set[int]:
+    """
+    Shapes that are the letters of a heading drawn as artwork.
+
+    Design tools can turn a name into outlines, one small shape a letter. Five
+    or more side by side on one row are lettering, not contact icons.
+    """
+    small = [
+        i for i, r in enumerate(rects)
+        if 0 < r.width <= ICON_MAX_SIZE and 4 < r.height <= ICON_MAX_SIZE
+    ]
+    small.sort(key=lambda i: rects[i].x0)
+    found: set[int] = set()
+    used: set[int] = set()
+    for first in small:
+        if first in used:
+            continue
+        chain = [first]
+        for i in small:
+            last = rects[chain[-1]]
+            rect = rects[i]
+            if (
+                i not in used
+                and rect.x0 >= last.x1 - 0.2 * last.width
+                and rect.x0 - last.x1 <= 0.6 * max(last.height, rect.height)
+                and _same_row(rect, last)
+                and i != first
+            ):
+                chain.append(i)
+        if len(chain) >= 5:
+            found.update(chain)
+            used.update(chain)
+    return found
+
+
 def _page_characters(page: pymupdf.Page) -> list[tuple[str, str, pymupdf.Rect]]:
     """Every character on the page, with the font it is drawn in and its box."""
     chars: list[tuple[str, str, pymupdf.Rect]] = []
@@ -1907,9 +2013,15 @@ def _page_characters(page: pymupdf.Page) -> list[tuple[str, str, pymupdf.Rect]]:
     return chars
 
 
-def _icon_glyph_rects(chars: list[tuple[str, str, pymupdf.Rect]]) -> list[pymupdf.Rect]:
+def _icon_glyph_rects(
+    chars: list[tuple[str, str, pymupdf.Rect]], letters: set[int]
+) -> list[pymupdf.Rect]:
     """Every character on the page that is really an icon."""
-    return [rect for letter, font, rect in chars if _is_icon_glyph(letter, font)]
+    return [
+        rect
+        for i, (letter, font, rect) in enumerate(chars)
+        if i not in letters and _is_icon_glyph(letter, font)
+    ]
 
 
 def _mostly_covered(rect: pymupdf.Rect, targets: list[pymupdf.Rect]) -> bool:
@@ -1933,6 +2045,39 @@ ICON_PADDING = 1.0
 #: 6pt, where it is nowhere near enough at 20pt.
 ICON_SAFE_INTRUSION_RATIO = 0.05
 ICON_SAFE_INTRUSION_MAX = 0.5
+
+
+def _clear_of_letters(box: pymupdf.Rect, keepers: list[pymupdf.Rect]) -> pymupdf.Rect:
+    """
+    Trim a detail's box so it does not reach into letters that are staying.
+
+    Lines set close together overlap: the box around the phone number reaches
+    into the foot of the name above it, which deleted those letters or painted
+    over half of one. A glyph goes when any fair part of it is in the box, so
+    the detail is still removed in full from a trimmed one. The middle of the
+    detail's own line is always kept in the box.
+    """
+    trimmed = pymupdf.Rect(box)
+    x0, y0, x1, y1 = box
+    top, bottom = y0 + 0.35 * (y1 - y0), y1 - 0.35 * (y1 - y0)
+    for other in keepers:
+        ox0, oy0, ox1, oy1 = other
+        if ox0 >= x1 or ox1 <= x0 or oy0 >= y1 or oy1 <= y0:
+            continue
+        across = min(ICON_SAFE_INTRUSION_MAX, (ox1 - ox0) * ICON_SAFE_INTRUSION_RATIO)
+        down = min(ICON_SAFE_INTRUSION_MAX, (oy1 - oy0) * ICON_SAFE_INTRUSION_RATIO)
+        same_line = min(y1, oy1) - max(y0, oy0) > 0.65 * min(y1 - y0, oy1 - oy0)
+        if same_line:
+            # A neighbour on the same line: at most a sliver, from the kerning.
+            if (ox0 + ox1) / 2 >= x1:
+                trimmed.x1 = min(trimmed.x1, ox0 + across)
+            elif (ox0 + ox1) / 2 <= x0:
+                trimmed.x0 = max(trimmed.x0, ox1 - across)
+        elif oy0 + oy1 < y0 + y1:
+            trimmed.y0 = max(trimmed.y0, min(oy1 - down, top))
+        else:
+            trimmed.y1 = min(trimmed.y1, max(oy0 + down, bottom))
+    return trimmed if trimmed.x1 - trimmed.x0 > 0.5 else pymupdf.Rect(box)
 
 
 def _safe_icon_box(
@@ -2095,6 +2240,9 @@ def _contact_icons(
     page: pymupdf.Page,
     targets: list[pymupdf.Rect],
     chars: list[tuple[str, str, pymupdf.Rect]],
+    letters: set[int],
+    drawings: list[pymupdf.Rect],
+    name_is_text: bool,
 ) -> list[pymupdf.Rect]:
     """
     The icons belonging to the contact details that have just been removed.
@@ -2113,16 +2261,15 @@ def _contact_icons(
     if not targets:
         return []
 
-    candidates: list[pymupdf.Rect] = _icon_glyph_rects(chars)
+    candidates: list[pymupdf.Rect] = _icon_glyph_rects(chars, letters)
     try:
         for image in page.get_images(full=True):
             candidates.extend(page.get_image_rects(image[0]))
     except Exception:  # image geometry is best-effort only
         pass
-    for drawing in page.get_drawings():
-        rect = drawing.get("rect")
-        if rect:
-            candidates.append(rect)
+    # Only a CV whose name is not in its text can have it drawn as outlines.
+    lettering = set() if name_is_text else _outlined_lettering(drawings)
+    candidates.extend(rect for i, rect in enumerate(drawings) if i not in lettering)
 
     found: list[pymupdf.Rect] = []
     for rect in candidates:
@@ -2211,12 +2358,185 @@ def _value_below(number: int, boxes: list[pymupdf.Rect | None]) -> int | None:
     return nearest if gap <= box.height * ADDRESS_BLOCK_LINE_GAP else None
 
 
-def _survives(text: str, hits: list[tuple[int, int, str]]) -> bool:
-    """Whether anything readable is left on a line once its hits are removed."""
+_OPENERS = {"(": ")", "[": "]", "{": "}", "<": ">"}
+
+#: What a number is for, written after it: "(M)", "(WhatsApp)".
+AFTER_DETAIL_RE = re.compile(
+    r"\s*[(\[]\s*(?:m|r|o|h|w|p|mob|mobile|cell|res|residence|resi|off|office|home|work"
+    r"|personal|whats\s*app|call|calling|primary|alt|alternate|emergency|self)\s*\.?\s*[)\]]",
+    re.IGNORECASE,
+)
+
+#: A short label left pointing at a detail that has gone: "M:", "Ph.", "Pin No".
+SHORT_LABEL = r"(?:[MPTECWRO]|Ph|Mo|Tel|Mob|Cell)"
+SHORT_LABEL_LINE_RE = re.compile(rf"[\s|•·,;/(\[]*{SHORT_LABEL}\s*[.:\-–—)]+\s*", re.IGNORECASE)
+LABEL_BEFORE_DETAIL_RE = re.compile(
+    rf"(?:(?:^|(?<=[\s|•·,;/(\[])){SHORT_LABEL}\s*\.?\s*:"
+    r"|\b(?:pin|zip|postal|post)(?:\s*code)?(?:\s*(?:nos?|number))?)[\s.:\-–—]*$",
+    re.IGNORECASE,
+)
+SITE_LABEL_BEFORE_RE = re.compile(
+    rf"(?:^|(?<=[|•·●▪,;]))\s*{_SOCIAL_LABEL}[\s:\-–—(\[<]*$", re.IGNORECASE
+)
+
+#: Left with nothing but this, a scrap between two removed details goes too.
+SCRAP_RE = re.compile(rf"\s*(?:and|or|\d{{1,2}}\s*[.)]|{SHORT_LABEL}\s*[.:\-–—)]+)\s*", re.IGNORECASE)
+
+LEADING_MARKS_RE = re.compile(r"^[\s.,;:|/&\-–—)\]}>•·●▪]+")
+TRAILING_MARKS_RE = re.compile(r"[\s,;:|/&\-–—(\[{<•·●▪]+$")
+
+
+def _bracket_pairs(text: str) -> list[tuple[int, int]]:
+    pairs: list[tuple[int, int]] = []
+    stack: list[int] = []
+    for i, ch in enumerate(text):
+        if ch in _OPENERS:
+            stack.append(i)
+        elif ch in _OPENERS.values():
+            for depth in range(len(stack) - 1, -1, -1):
+                if _OPENERS[text[stack[depth]]] == ch:
+                    pairs.append((stack[depth], i))
+                    del stack[depth:]
+                    break
+    return pairs
+
+
+def _removed_characters(text: str, hits: list[tuple[int, int, str]]) -> set[int]:
+    """
+    Which characters of a line go: its details, and the marks they leave.
+
+    Taking only the detail left "(", ")", "(M)", "&", "M:" or "Pin No" behind,
+    which looks careless on a CV sent to a client. Only marks beside something
+    removed are touched, so a line that lost nothing is never changed.
+    """
     gone: set[int] = set()
     for start, end, _category in hits:
-        wide_start, wide_end = _widen(text, start, end)
-        gone.update(range(wide_start, wide_end))
+        gone.update(range(*_widen(text, start, end)))
+    if not gone:
+        return gone
+    site_starts = [s for s, _e, category in hits if category == "url"]
+    pairs = _bracket_pairs(text)
+
+    for _round in range(6):
+        before = len(gone)
+        for i, j in pairs:
+            if not any(k in gone for k in range(i, j + 1)):
+                continue
+            inside = [k for k in range(i + 1, j) if text[k].isalnum()]
+            if not any(k not in gone for k in inside):
+                gone.update(range(i, j + 1))
+            elif i in gone or j in gone or inside[0] in gone or inside[-1] in gone:
+                gone.update((i, j))
+
+        start = 0
+        while start < len(text):
+            if start in gone:
+                start += 1
+                continue
+            end = start
+            while end < len(text) and end not in gone:
+                end += 1
+            scrap = text[start:end]
+            if not any(ch.isalnum() for ch in scrap) or SCRAP_RE.fullmatch(scrap):
+                gone.update(range(start, end))
+            else:
+                if start > 0:
+                    match = AFTER_DETAIL_RE.match(scrap) or LEADING_MARKS_RE.match(scrap)
+                    if match:
+                        gone.update(range(start, start + match.end()))
+                if end < len(text):
+                    match = LABEL_BEFORE_DETAIL_RE.search(scrap)
+                    if not match and any(end <= s <= end + 4 for s in site_starts):
+                        match = SITE_LABEL_BEFORE_RE.search(scrap)
+                    match = match or TRAILING_MARKS_RE.search(scrap)
+                    if match:
+                        gone.update(range(start + match.start(), end))
+            start = end
+        if len(gone) == before:
+            break
+    # A kept bracket whose partner was swept up as a loose mark goes as well.
+    for i, j in pairs:
+        if (i in gone) != (j in gone):
+            gone.update((i, j))
+    return gone
+
+
+def _clear_marks_beside(
+    page_lines: list[tuple[str, list[tuple[int, int, pymupdf.Rect]]]],
+    boxes: list[pymupdf.Rect | None],
+    removed: list[set[int]],
+) -> None:
+    """
+    Take marks away that sit in a piece of text of their own beside a detail.
+
+    A PDF often stores "(", "|", "•" or "M:" apart from the number next to it,
+    so the line they are on lost nothing itself.
+    """
+    if not any(removed):
+        return
+
+    def edge_gone(number: int, last: bool) -> bool:
+        text = page_lines[number][0]
+        shown = [i for i, ch in enumerate(text) if not ch.isspace()]
+        return bool(shown) and shown[-1 if last else 0] in removed[number]
+
+    for _round in range(3):
+        changed = False
+        for n, (text, _spans) in enumerate(page_lines):
+            box = boxes[n]
+            shown = [i for i, ch in enumerate(text) if not ch.isspace() and i not in removed[n]]
+            if box is None or not shown:
+                continue
+            reach = 4 * box.height
+            left = right = None
+            for other, other_box in enumerate(boxes):
+                if other == n or other_box is None or not _same_row(box, other_box):
+                    continue
+                if other_box.x1 <= box.x0 + 2 and box.x0 - other_box.x1 <= reach:
+                    if left is None or other_box.x1 > boxes[left].x1:
+                        left = other
+                elif other_box.x0 >= box.x1 - 2 and other_box.x0 - box.x1 <= reach:
+                    if right is None or other_box.x0 < boxes[right].x0:
+                        right = other
+            after_gap = left is not None and edge_gone(left, last=True)
+            before_gap = right is not None and edge_gone(right, last=False)
+            under = None if right is not None else _value_below(n, boxes)
+            take: set[int] = set()
+            if not (after_gap or before_gap):
+                # "Surat-" with the postcode wrapped onto the next line.
+                if (
+                    under is not None
+                    and re.search(r"[A-Za-z]\s*[-–—]\s*$", text)
+                    and edge_gone(under, last=False)
+                    and page_lines[under][0].strip()[:1].isdigit()
+                ):
+                    take = set(range(TRAILING_MARKS_RE.search(text).start(), len(text)))
+            elif not any(text[i].isalnum() for i in shown):
+                rule = len(shown) > 3 and len({text[i] for i in shown}) == 1
+                if not rule and not any(_is_icon_glyph(text[i], "") for i in shown):
+                    take = set(range(len(text)))
+            elif before_gap and SHORT_LABEL_LINE_RE.fullmatch(text):
+                take = set(range(len(text)))
+            else:
+                if before_gap:
+                    match = TRAILING_MARKS_RE.search(text)
+                    # "DOB:" is a label of its own, not a mark left over.
+                    if match and ":" not in match.group():
+                        take |= set(range(match.start(), len(text)))
+                if after_gap:
+                    match = re.match(r"\s*[|,;/&)\]–—-]+\s*", text)
+                    if match:
+                        take |= set(range(match.end()))
+            if take - removed[n]:
+                removed[n] |= take
+                changed = True
+        if not changed:
+            return
+
+
+def _survives(text: str, hits: list[tuple[int, int, str]]) -> bool:
+    """Whether anything readable is left on a line once its hits are removed."""
+    gone = _removed_characters(text, hits)
     return any(ch.isalnum() for i, ch in enumerate(text) if i not in gone)
 
 
@@ -2398,6 +2718,80 @@ def _remove_photo_frame(page: pymupdf.Page, photo: pymupdf.Rect) -> None:
     page.apply_redactions(**options)
 
 
+def _remove_icon_pictures(page: pymupdf.Page, cores: list[pymupdf.Rect]) -> None:
+    """
+    Take out icons that are pictures by emptying the picture itself.
+
+    Nothing is painted, so a rule or a letter under the picture's clear margin
+    is not cut. A picture also used somewhere that stays is left for the
+    painted pass.
+    """
+    gone = {tuple(round(v, 1) for v in core) for core in cores}
+    try:
+        images = {image[0] for image in page.get_images(full=True)}
+        elsewhere = {
+            image[0]
+            for other in page.parent
+            if other.number != page.number
+            for image in page.parent.get_page_images(other.number, full=True)
+        } if images else set()
+        for xref in images - elsewhere:
+            rects = page.get_image_rects(xref)
+            if rects and all(tuple(round(v, 1) for v in rect) in gone for rect in rects):
+                page.delete_image(xref)
+    except Exception:  # the painted pass still covers whatever is left
+        return
+
+
+def _needs_paint(
+    rect: pymupdf.Rect, pictures: list[pymupdf.Rect], drawings: list[pymupdf.Rect]
+) -> bool:
+    """
+    Whether artwork under a removed detail would still show it.
+
+    A scan or an underline would. The shape the whole detail sits on, and a
+    long rule running past it, are part of the page's design and stay.
+    """
+    if any(rect.intersects(picture) for picture in pictures):
+        return True
+    long = 2 * ICON_MAX_SIZE
+    core = rect + (2, 2, -2, -2) if min(rect.width, rect.height) > 5 else rect
+    return any(
+        art.x0 < rect.x1 and art.x1 > rect.x0 and art.y0 < rect.y1 and art.y1 > rect.y0
+        and not art.contains(core)
+        and not (art.height < 3 and art.width > max(long, 1.5 * rect.width))
+        and not (art.width < 3 and art.height > max(long, 1.5 * rect.height))
+        for art in drawings
+    )
+
+
+def _remove_what_is_left(
+    page: pymupdf.Page,
+    page_lines: list[tuple[str, list[tuple[int, int, pymupdf.Rect]]]],
+    removed: list[set[int]],
+) -> None:
+    """
+    Delete any character of a detail that a trimmed box missed.
+
+    Hiding the contact details comes before the look of the line above, so
+    whatever is still there goes with its full box.
+    """
+    def key(letter: str, rect: pymupdf.Rect) -> tuple[str, int, int]:
+        return letter, round(rect.x0), round(rect.y0)
+
+    still = {key(letter, rect) for letter, _font, rect in _page_characters(page)}
+    missed = [
+        rect
+        for (text, spans), gone in zip(page_lines, removed)
+        for i, _end, rect in spans
+        if i in gone and not text[i].isspace() and key(text[i], rect) in still
+    ]
+    for rect in missed:
+        page.add_redact_annot(rect, fill=False)
+    if missed:
+        page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
+
+
 def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> RedactionReport:
     """
     Delete contact and personal location details from every page, in place.
@@ -2566,55 +2960,112 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
                     line_hits[number].append((0, len(text), "heading"))
 
         targets: list[pymupdf.Rect] = []
-        for (text, spans), kept in zip(page_lines, line_hits):
+        removed = [
+            _removed_characters(text, kept)
+            for (text, _spans), kept in zip(page_lines, line_hits)
+        ]
+        _clear_marks_beside(page_lines, boxes, removed)
+        for (text, spans), kept, gone in zip(page_lines, line_hits, removed):
             for start, end, category in kept:
                 report.add(category, text[start:end])
-                wide_start, wide_end = _widen(text, start, end)
-                targets.extend(_rects_for_span(spans, wide_start, wide_end))
+            start = None
+            for i in range(len(text) + 1):
+                if i in gone and start is None:
+                    start = i
+                elif i not in gone and start is not None:
+                    targets.extend(_rects_for_span(spans, start, i))
+                    start = None
 
         # A contact link's own rectangle counts as a place a detail sat, so an
         # icon is still found when the link was never written out as text.
         chars = _page_characters(page)
         link_rects = [rect for rect, _uri in contact_links]
-        cores = _contact_icons(page, targets + link_rects, chars)
+        runs = _touching_runs(chars)
+        letters = _unreadable_letters(chars, runs, targets)
+        drawings = [d["rect"] for d in page.get_drawings() if d.get("rect")]
+        cores = _contact_icons(
+            page,
+            targets + link_rects,
+            chars,
+            letters,
+            drawings,
+            name_is_text=not protect or _squash(protect) in _squash(page.get_text()),
+        )
         cores += [
             rect
             for rect in _icon_only_links(page, link_rects)
             if not any(rect in found for found in cores)
         ]
 
-        # Text that is staying, which an icon's redaction box must not reach
-        # into. Characters already inside a target are going anyway, and so
-        # are letters drawn on an icon - the "in" on a LinkedIn badge.
-        keepers = [
-            rect
-            for letter, font, rect in chars
+        # Text that is staying, which no redaction box may reach into.
+        # Characters already inside a target are going anyway, and so are the
+        # letters drawn on an icon - the "in" on a LinkedIn badge. That takes a
+        # word of its own lying wholly on the icon: an icon's picture often has
+        # a wide clear margin, and one reaching over the "P" of "Pune" must not
+        # take it.
+        badge: set[int] = set()
+        for run in runs:
+            if len(run) <= 3 and all(_mostly_covered(chars[i][2], cores) for i in run):
+                badge.update(run)
+        staying = [
+            (letter, rect)
+            for i, (letter, font, rect) in enumerate(chars)
             if not letter.isspace()
-            and not _is_icon_glyph(letter, font)
+            and i not in badge
+            and (i in letters or not _is_icon_glyph(letter, font))
             and not _mostly_covered(rect, targets)
-            and not _mostly_covered(rect, cores)
         ]
+        keepers = [rect for _letter, rect in staying]
         icons = _outermost(
             [box for box in (_safe_icon_box(core, keepers) for core in cores) if box]
         )
 
+        _remove_icon_pictures(page, cores)
+        pictures: list[pymupdf.Rect] = []
+        if targets or icons:
+            for image in page.get_images(full=True):
+                try:
+                    if min(image[2], image[3]) > 1:  # an emptied one is a single dot
+                        pictures.extend(page.get_image_rects(image[0]))
+                except Exception:  # image geometry is best-effort only
+                    pass
         for rect in targets:
-            # Filled with the surrounding paper colour rather than black bars,
-            # so the redaction disappears into the CV's own design.
-            page.add_redact_annot(rect, fill=_rect_background(snapshot, rect, page_bg))
+            box = _clear_of_letters(rect, keepers)
+            # The text itself is deleted, so paint is only needed where a scan
+            # or an underline would still show the detail. It is the
+            # surrounding paper's colour rather than a black bar, so the
+            # redaction disappears into the CV's own design.
+            painted = _needs_paint(rect, pictures, drawings)
+            page.add_redact_annot(
+                box, fill=_rect_background(snapshot, rect, page_bg) if painted else False
+            )
 
         if targets:
             # Text only on this pass: a redaction box that happens to graze a
             # photograph must not damage it.
             page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
+            _remove_what_is_left(page, page_lines, removed)
 
         # The little LinkedIn or GitHub glyph beside a link survives the text
         # being deleted, leaving an icon pointing at nothing, so it goes in a
         # second pass - the only one allowed to touch artwork.
         if icons:
-            for rect in icons:
-                page.add_redact_annot(rect, fill=_rect_background(snapshot, rect, page_bg))
-            page.apply_redactions(**_ICON_REDACT_OPTIONS)
+            on_picture = [r for r in icons if any(r.intersects(p) for p in pictures)]
+            # An emptied picture must not be cut again: part of it turns black.
+            for group, options in (
+                (
+                    [r for r in icons if r not in on_picture],
+                    {**_ICON_REDACT_OPTIONS, "images": pymupdf.PDF_REDACT_IMAGE_NONE},
+                ),
+                (on_picture, _ICON_REDACT_OPTIONS),
+            ):
+                for rect in group:
+                    painted = _needs_paint(rect, pictures, drawings)
+                    page.add_redact_annot(
+                        rect, fill=_rect_background(snapshot, rect, page_bg) if painted else False
+                    )
+                if group:
+                    page.apply_redactions(**options)
 
         _remove_photo(page, report)
 
