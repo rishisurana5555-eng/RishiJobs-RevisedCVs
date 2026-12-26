@@ -319,6 +319,12 @@ if result:
     elif report.pages_without_text:
         pages = ", ".join(str(p) for p in report.pages_without_text)
         st.warning(f"No text found on page(s) {pages} - check those by hand.")
+    if getattr(report, "pages_read_from_pictures", None):
+        pages = ", ".join(str(p) for p in report.pages_read_from_pictures)
+        st.warning(
+            f"Page(s) {pages} have text inside a picture. The contact details, address and "
+            "photo found there were removed, but please look the CV over once before sending it."
+        )
 
     if report.note_truncated:
         st.warning(
@@ -378,7 +384,12 @@ if result:
             cautions.append("This CV looks like a scan: nothing could be removed, so the contact details are still on it. Check it by hand.")
         elif report.pages_without_text:
             cautions.append(f"No text found on page(s) {', '.join(map(str, report.pages_without_text))} - check those by hand.")
-        elif not report.total:
+        if getattr(report, "pages_read_from_pictures", None):
+            cautions.append(
+                f"Page(s) {', '.join(map(str, report.pages_read_from_pictures))} have text inside a picture. "
+                "What was found there was removed; look the CV over once before sending it."
+            )
+        if not report.total and not report.pages_without_text:
             cautions.append("No contact details were found to remove - if the CV shows an email or phone number, check it by hand.")
         if report.note_truncated:
             cautions.append("The recruiter note was too long for the box and was shortened on the CV.")

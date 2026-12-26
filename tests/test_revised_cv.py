@@ -49,6 +49,38 @@ def test_unreadable_small_capitals_are_letters_not_icons():
     assert c._unreadable_letters(chars, runs, []) == {1, 2, 3, 4}
 
 
+def test_details_inside_a_picture_are_erased_and_the_name_stays():
+    draft = pymupdf.open()
+    page = draft.new_page(width=500, height=120)
+    for x, y, size, text in (
+        (20, 30, 18, "ASHA VERMA"), (330, 30, 12, "CIVIL ENGINEER"),
+        (20, 60, 12, "E-mail: - asha.verma@example.com"), (330, 60, 12, "+91 98250 12345"),
+    ):
+        page.insert_text((x, y), text, fontsize=size)
+    doc = pymupdf.open()
+    sheet = doc.new_page()
+    sheet.insert_image(pymupdf.Rect(50, 60, 550, 180), pixmap=page.get_pixmap(dpi=200))
+    sheet.insert_text((60, 300), "Worked on residential projects.", fontsize=10)
+    report = c.redact_contacts(doc, "Asha Verma")
+    assert report.pages_read_from_pictures == [1]
+    shown = " ".join(t for p in c._read_pictures(doc[0]) for t, _s in p.lines)
+    assert "ASHA VERMA" in shown and "CIVIL ENGINEER" in shown, shown
+    assert "@" not in shown and "98250" not in shown and "mail" not in shown.lower(), shown
+
+
+def test_home_address_goes_and_the_city_stays():
+    for lines, kept in (
+        (("12, Kaveri Nagar-3", "Station road, Lakhanpura,", "B/H.Meghdoot Soc.,", "Surat-395999"), "Lakhanpura, / Surat"),
+        (("C/14 MEGHDOOT SOCI,OPP MEHTA", "SPORTS GROUND LAKHAN,", "BHARUCH,", "GUJARAT-392999."), "BHARUCH, / GUJARAT"),
+        (("Shree Kunj, Lakhanpura, Surat - 395999",), "Lakhanpura, Surat"),
+        (("Shree Kunj, Lakhanpura, Surat - 395999 | +91 98250 12345",), "Lakhanpura, Surat"),
+        (("CURRICULUM VITAE  C-14, MEGHDOOT SOCIETY,",), "CURRICULUM VITAE"),
+        (("Koregaon Park, Pune - 411001",), "Koregaon Park, Pune"),
+    ):
+        left = redact([(40, 80 + i * 13, 10, line) for i, line in enumerate(lines)])
+        assert left == kept, (lines, left)
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_"):

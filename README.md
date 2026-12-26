@@ -225,7 +225,7 @@ A scanned or image-only page is the exception: it is scaled to fit rather than s
 
 ## Important limits
 
-- **Scanned CVs cannot be redacted.** If a CV is a photo or a scan there is no text layer to search, so nothing is removed and the contact details are still visible. The tool detects this and shows a loud error - the app does not silently hand back a CV that only looks redacted. OCR would be the fix, and isn't built yet.
+- **Scans and pictures are read by OCR.** Text inside a picture (a whole scanned page, or a heading pasted as one image) is read with Tesseract through PyMuPDF, using `templates/tessdata/eng.traineddata` ([tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast), Apache 2.0). The same rules apply, and the details and the photo are blanked in the picture's own pixels. OCR can misread, so the app asks for a quick look at such CVs. Turned or mirrored pictures are not read; a page with nothing readable still shows the loud error.
 - **Always eyeball the result.** The app lists exactly what it removed. Phone and address formats vary endlessly; check before sending a CV to a client.
 - **Dates of birth are not redacted.** Remove those by hand if needed.
 - **The area and city are kept on purpose**, so a client can see roughly where the candidate is. Only the street and building go. Set `REDACT_CITY_AND_AREA = True` to strip those too.
@@ -263,7 +263,6 @@ The details box renders with a system TrueType font (Arial, Segoe UI, DejaVu or 
 
 ## Ideas to extend
 
-- OCR (`pytesseract` / `ocrmypdf`) so scanned CVs can be redacted too
 - Bulk processing - several CVs in one go, zipped up
 - Optional redaction of dates of birth
 - Deploy the API (Render/Railway/Fly.io) and point `CV_API_URL` at it

@@ -32,6 +32,9 @@ import pymupdf
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOGO_PATH = os.path.join(BASE_DIR, "templates", "logo.png")
 
+#: English reading data (Tesseract, Apache 2.0) for text that is part of a picture.
+TESSDATA_DIR = os.path.join(BASE_DIR, "templates", "tessdata")
+
 #: Upload ceiling. Well above any real CV, low enough to keep a bad upload
 #: from parking a multi-hundred-megabyte file in memory.
 MAX_UPLOAD_MB = 25
@@ -433,7 +436,7 @@ ADDRESS_WEAK_RE = re.compile(
 SOCIETY_RE = re.compile(
     r"\b(?:heights?|parks?|enclave|greens|homes|gardens?|residences?|complex"
     r"|bungalows?|bunglows?|row\s*houses?|mansions?|palace|niwas|bhawan|bhuvan"
-    r"|sadan|kutir|chawl|c\.?h\.?s\.?"
+    r"|sadan|kutir|chawl|c\.?h\.?s\.?|soci?|socy|sct"
     r"|(?:green|royal|golden|silver|crystal|pearl|galaxy)\s+city)(?!\w)",
     re.IGNORECASE,
 )
@@ -462,7 +465,7 @@ BUILDING_TAIL_RE = re.compile(
 
 #: How an address points at a door without naming a street.
 ADDRESS_LANDMARK_RE = re.compile(
-    r"^(?:near|nr\.?|opp\.?|opposite|behind|beside|next\s+to)\b", re.IGNORECASE
+    r"^(?:(?:near|nr\.?|opp\.?|opposite|behind|beside|next\s+to)\b|b\s*/\s*h\b)", re.IGNORECASE
 )
 
 #: An address is written in short pieces. Anything longer is a sentence.
@@ -520,6 +523,20 @@ ludhiana agra nashik faridabad meerut rajkot varanasi srinagar aurangabad
 dhanbad amritsar navi-mumbai allahabad prayagraj ranchi howrah coimbatore
 jabalpur gwalior vijayawada jodhpur madurai raipur kota chandigarh guwahati
 solapur mysore mysuru trivandrum thiruvananthapuram kochi cochin ernakulam
+bharuch ankleshwar navsari valsad vapi bardoli vyara silvassa daman diu anand
+nadiad gandhinagar mehsana bhavnagar jamnagar junagadh bhuj gandhidham morbi
+porbandar palanpur godhra dahod surendranagar amreli botad himmatnagar
+kalyan dombivli vasai virar panvel ulhasnagar bhiwandi kolhapur sangli satara
+ahmednagar jalgaon dhule akola amravati latur nanded ratnagiri
+ujjain sagar ratlam satna rewa bikaner ajmer alwar bhilwara sikar pali
+gorakhpur bareilly aligarh moradabad jhansi mathura saharanpur
+bhilai bilaspur durg cuttack rourkela jamshedpur bokaro gaya muzaffarpur
+hubli belgaum belagavi mangalore mangaluru udupi davangere
+guntur nellore kurnool rajahmundry kakinada nizamabad karimnagar
+tiruchirappalli trichy vellore erode tiruppur thrissur kozhikode calicut kannur
+kollam kottayam palakkad puducherry pondicherry jalandhar patiala bathinda
+mohali panchkula ambala karnal panipat sonipat rohtak hisar siliguri durgapur
+asansol haridwar roorkee haldwani
 bhubaneswar dehradun goa panaji shimla jammu udaipur tirupati salem warangal
 karnataka maharashtra gujarat rajasthan punjab haryana kerala telangana odisha
 bihar jharkhand assam uttarakhand chhattisgarh sikkim manipur meghalaya
@@ -600,6 +617,9 @@ class RedactionReport:
         cleaned = text.strip().strip("".join(SEPARATORS))
         if cleaned and cleaned not in bucket:
             bucket.append(cleaned)
+
+    #: Pages where text inside a picture was read and searched.
+    pages_read_from_pictures: list[int] = field(default_factory=list)
 
     @property
     def total(self) -> int:
@@ -777,6 +797,365 @@ def _line_groups(page: pymupdf.Page) -> Iterable[tuple[str, list[tuple[int, int,
                 yield text, spans
 
 
+PageLine = "tuple[str, list[tuple[int, int, pymupdf.Rect]]]"
+
+
+def _join_spread_rows(page_lines: list) -> list:
+    """
+    Put a justified line back together.
+
+    "SPORTS   GROUND   LAKHAN," stretched to the column's width comes out of the
+    PDF as three lines. Joined only when the pieces start and end exactly where
+    the line above or below them does, so table cells are left as they are.
+    """
+    boxes = _line_boxes(page_lines)
+    order = sorted((i for i, b in enumerate(boxes) if b is not None), key=lambda i: (round(boxes[i].y0), boxes[i].x0))
+    joined: dict[int, list[int]] = {}
+    used: set[int] = set()
+    for i in order:
+        if i in used or len(page_lines[i][0].split()) > 2:
+            continue
+        row = [i]
+        for j in order:
+            last = boxes[row[-1]]
+            if (
+                j not in used and j not in row and boxes[j].x0 >= last.x1 - 1
+                and abs(boxes[j].y0 - last.y0) < 1.5 and abs(boxes[j].y1 - last.y1) < 1.5
+                and boxes[j].x0 - last.x1 <= 5 * last.height and len(page_lines[j][0].split()) <= 2
+            ):
+                row.append(j)
+        if len(row) < 2 or sum(len(page_lines[j][0].split()) for j in row) > 7:
+            continue
+        left, right, box = boxes[row[0]].x0, boxes[row[-1]].x1, boxes[i]
+        if any(
+            n not in row and other is not None and len(page_lines[n][0].split()) >= 3
+            and abs(other.x0 - left) < 3 and abs(other.x1 - right) < 4
+            and max(other.y0 - box.y1, box.y0 - other.y1) <= box.height * 0.6
+            for n, other in enumerate(boxes)
+        ):
+            joined[i] = row
+            used.update(row)
+    if not joined:
+        return page_lines
+    result = []
+    for i, line in enumerate(page_lines):
+        if i in joined:
+            text, spans = "", []
+            for j in joined[i]:
+                if text and not text[-1].isspace():
+                    gap = pymupdf.Rect(spans[-1][2].x1, boxes[j].y0, boxes[j].x0, boxes[j].y1)
+                    spans.append((len(text), len(text) + 1, gap))
+                    text += " "
+                spans += [(s + len(text), e + len(text), r) for s, e, r in page_lines[j][1]]
+                text += page_lines[j][0]
+            result.append((text, spans))
+        elif i not in used:
+            result.append(line)
+    return result
+
+
+# ----------------------------------------------------- text in pictures ----
+
+#: Smallest picture worth reading, in points, and the sharpness it is read at.
+PICTURE_MIN_WIDTH = 60.0
+PICTURE_MIN_HEIGHT = 9.0
+PICTURE_READ_DPI = 300
+PICTURE_MAX_PIXELS = 9_000_000
+
+
+@dataclass
+class _Picture:
+    """A picture on the page, as it looks on white paper."""
+
+    xref: int
+    mask: int
+    rect: pymupdf.Rect
+    sheet: pymupdf.Document  # one page holding only this picture
+    lines: list = field(default_factory=list)
+
+
+def _digits_read_as_letters(text: str) -> str:
+    """"9825O l2345" as "98250 12345": the reader confuses these in numbers."""
+    swap = str.maketrans("OoQlI|SB", "00011158")
+
+    def mend(match: "re.Match[str]") -> str:
+        piece = match.group()
+        return piece.translate(swap) if sum(ch.isdigit() for ch in piece) >= 7 else piece
+
+    return re.sub(r"(?<![A-Za-z@.])[+\dOoQlI|SB][\dOoQlI|SB\s\-]{7,}[\dOoQlI|SB](?![A-Za-z@])", mend, text)
+
+
+#: An email as the reader may give it, with a stray space or a wrong "@".
+PICTURE_EMAIL_RE = re.compile(
+    r"[\w.%+-]+\s?[@©®]\s?[\w-]+(?:\s?\.\s?[\w-]+)+"
+    r"|(?=\S*[A-Za-z]{2})(?=(?:\S*\w){5})\S*@\S*"
+    r"|\S*(?:gmail|yahoo|hotmail|outlook|rediffmail|icloud)\s?[.,]\s?\w+",
+    re.IGNORECASE,
+)
+
+
+def _read_pictures(page: pymupdf.Page) -> list[_Picture]:
+    """
+    The page's pictures with the lines of text found in each.
+
+    Some CVs carry their whole heading - photo, name, email and phone - as one
+    picture, and a scan is a picture altogether. Nothing in the PDF's text
+    gives those details away, so the picture itself is read.
+    """
+    found: list[_Picture] = []
+    try:
+        images = page.get_images(full=True)
+    except Exception:
+        return found
+    for xref, mask in {(image[0], image[1]) for image in images if min(image[2], image[3]) > 1}:
+        try:
+            placed = page.get_image_rects(xref, transform=True)
+        except Exception:
+            continue
+        for rect, matrix in placed:
+            if rect.width < PICTURE_MIN_WIDTH or rect.height < PICTURE_MIN_HEIGHT:
+                continue
+            if abs(matrix.b) > 0.5 or abs(matrix.c) > 0.5 or matrix.a <= 0 or matrix.d <= 0:
+                continue  # turned or mirrored: positions would not match
+            try:
+                sheet = pymupdf.open()
+                paper = sheet.new_page(width=rect.width, height=rect.height)
+                pix = _picture_pixels(page.parent, xref, mask)
+                paper.insert_image(paper.rect, pixmap=pix, keep_proportion=False)
+                picture = _Picture(xref, mask, pymupdf.Rect(rect), sheet)
+                found.append(picture)
+                zoom = PICTURE_READ_DPI / 72
+                zoom = min(zoom, (PICTURE_MAX_PIXELS / (rect.width * rect.height)) ** 0.5)
+                view = paper.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+                read = pymupdf.open("pdf", view.pdfocr_tobytes(language="eng", tessdata=TESSDATA_DIR))
+                across = rect.width / read[0].rect.width
+                down = rect.height / read[0].rect.height
+                for text, spans in _line_groups(read[0]):
+                    picture.lines.append(
+                        (
+                            _digits_read_as_letters(text),
+                            [
+                                (s, e, pymupdf.Rect(
+                                    rect.x0 + r.x0 * across, rect.y0 + r.y0 * down,
+                                    rect.x0 + r.x1 * across, rect.y0 + r.y1 * down,
+                                ))
+                                for s, e, r in spans
+                            ],
+                        )
+                    )
+                read.close()
+            except Exception:  # an unreadable picture is left as it is
+                continue
+    return found
+
+
+def _picture_pixels(doc: pymupdf.Document, xref: int, mask: int) -> pymupdf.Pixmap:
+    """The picture in RGB, with its transparency when it has any."""
+    pix = _load_picture(doc, xref)
+    if pix.colorspace is None or pix.colorspace.n != 3:
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+    if mask:
+        clear = pymupdf.Pixmap(doc, mask)
+        if (clear.width, clear.height) != (pix.width, pix.height):
+            clear = pymupdf.Pixmap(clear, pix.width, pix.height, None)
+        if pix.alpha:
+            pix = pymupdf.Pixmap(pix, 0)
+        pix = pymupdf.Pixmap(pix, clear)
+    return pix
+
+
+def _picture_photo(picture: _Picture, page: pymupdf.Page) -> "pymupdf.Rect | None":
+    """
+    Where the candidate's photo sits inside a larger picture on page 1.
+
+    A solid patch of the size and shape of a photo, set apart by a plain colour
+    - the paper, or a sidebar - and holding a photo's many colours. Text is
+    never solid.
+    """
+    if page.number != 0:
+        return None
+    pix = picture.sheet[0].get_pixmap(alpha=False)
+    width, height, n, data = pix.width, pix.height, pix.n, pix.samples
+    common = Counter(
+        (data[i] & 0xF0, data[i + 1] & 0xF0, data[i + 2] & 0xF0)
+        for y in range(0, height, 4)
+        for i in range(y * width * n, (y + 1) * width * n, 4 * n)
+    )
+    seen = sum(common.values())
+    for base, count in common.most_common(4):
+        if count < seen * 0.04:
+            break
+        photo = _photo_against(picture, page, pix, [v + 8 for v in base])
+        if photo is not None:
+            return photo
+    return None
+
+
+def _photo_against(
+    picture: _Picture, page: pymupdf.Page, pix: pymupdf.Pixmap, base: list[int]
+) -> "pymupdf.Rect | None":
+    """The photo, when it stands on this plain colour."""
+    width, height, n, data = pix.width, pix.height, pix.n, pix.samples
+    cell = 6
+    columns, rows = width // cell, height // cell
+    solid = set()
+    for row in range(rows):
+        for column in range(columns):
+            ink = 0
+            for y in range(row * cell, row * cell + cell, 2):
+                for x in range(column * cell, column * cell + cell, 2):
+                    i = (y * width + x) * n
+                    if abs(data[i] - base[0]) + abs(data[i + 1] - base[1]) + abs(data[i + 2] - base[2]) > 45:
+                        ink += 1
+            if ink >= 5:  # of nine
+                solid.add((column, row))
+    while solid:
+        queue, patch = [solid.pop()], []
+        while queue:
+            column, row = queue.pop()
+            patch.append((column, row))
+            for near in ((column + 1, row), (column - 1, row), (column, row + 1), (column, row - 1)):
+                if near in solid:
+                    solid.remove(near)
+                    queue.append(near)
+        x0, x1 = min(c for c, _r in patch), max(c for c, _r in patch) + 1
+        y0, y1 = min(r for _c, r in patch), max(r for _c, r in patch) + 1
+        wide, tall = (x1 - x0) * cell, (y1 - y0) * cell
+        if (
+            wide < PHOTO_MIN_SIZE or tall < PHOTO_MIN_SIZE
+            or wide > page.rect.width * PHOTO_MAX_WIDTH_RATIO
+            or tall > page.rect.height * PHOTO_MAX_HEIGHT_RATIO
+            or not PHOTO_ASPECT[0] <= tall / wide <= PHOTO_ASPECT[1]
+            or picture.rect.y0 + y0 * cell > page.rect.height * PHOTO_TOP_RATIO
+            or len(patch) < 0.55 * (x1 - x0) * (y1 - y0)
+        ):
+            continue
+        colours = {
+            (data[i] & 0xF0, data[i + 1] & 0xF0, data[i + 2] & 0xF0)
+            for y in range(y0 * cell, y1 * cell)
+            for i in range((y * width + x0 * cell) * n, (y * width + x1 * cell) * n, n)
+        }
+        if len(colours) >= PHOTO_MIN_COLOURS:
+            return pymupdf.Rect(
+                picture.rect.x0 + x0 * cell - cell, picture.rect.y0 + y0 * cell - cell,
+                picture.rect.x0 + x1 * cell + cell, picture.rect.y0 + y1 * cell + cell,
+            )
+    return None
+
+
+def _grown_over_marks(
+    view: pymupdf.Pixmap, box: pymupdf.Rect, keepers: list[pymupdf.Rect], contact: bool
+) -> pymupdf.Rect:
+    """
+    A detail's box in a picture, with the icon before it and the shaded bar
+    behind it. Everything is in the picture's own points, one pixel a half.
+    """
+    n, data, width, height = view.n, view.samples, view.width, view.height
+
+    def pixel(x: int, y: int) -> tuple[int, int, int]:
+        i = (y * width + x) * n
+        return data[i], data[i + 1], data[i + 2]
+
+    def unlike(a: tuple, b: tuple) -> bool:
+        return sum(abs(p - q) for p, q in zip(a, b)) > 60
+
+    x0, y0 = max(0, int(box.x0 * 2)), max(0, int(box.y0 * 2))
+    x1, y1 = min(width, int(box.x1 * 2) + 1), min(height, int(box.y1 * 2) + 1)
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        return box
+    tall = y1 - y0
+    behind = Counter(pixel(x, y) for x in range(x0, x1, 2) for y in range(y0, y1, 2)).most_common(1)[0][0]
+    paper = Counter(pixel(x, y) for x in range(0, width, 7) for y in range(0, height, 7)).most_common(1)[0][0]
+    grown = pymupdf.Rect(box)
+    if unlike(behind, paper):
+        # A heading on a shaded bar: the bar goes with it, if it is only its own.
+        a, b, c, d = x0, y0, x1, y1
+        limit = 8 * tall
+        while a > 0 and x0 - a < limit and not unlike(pixel(a - 1, (y0 + y1) // 2), behind):
+            a -= 1
+        while c < width and c - x1 < limit and not unlike(pixel(c, (y0 + y1) // 2), behind):
+            c += 1
+        edge = min(width - 1, a + 2)
+        while b > 0 and y0 - b < tall and not unlike(pixel(edge, b - 1), behind):
+            b -= 1
+        while d < height and d - y1 < tall and not unlike(pixel(edge, d), behind):
+            d += 1
+        if x0 - a < limit and c - x1 < limit and y0 - b < tall and d - y1 < tall:
+            return pymupdf.Rect(a / 2 - 1, b / 2 - 1, c / 2 + 1, d / 2 + 1)
+        # Larger than that is a sidebar: its colour is the paper here.
+
+    def inked(x: int) -> bool:
+        return any(unlike(pixel(x, y), behind) for y in range(y0 + tall // 4, y1 - tall // 4))
+
+    # The reader's box can miss the top or foot of the letters: reach over the
+    # rest of them, as far as a clear row and never into a line that stays.
+    def row_inked(y: int) -> bool:
+        ink = sum(unlike(pixel(x, y), behind) for x in range(x0, x1))
+        return 0 < ink < 0.9 * (x1 - x0)  # inked right across is a rule: stop there
+
+    top, foot = y0, y1
+    while top > 0 and y0 - top < 0.7 * tall and row_inked(top):
+        top -= 1
+    while foot < height - 1 and foot - y1 < 0.7 * tall and row_inked(foot):
+        foot += 1
+    # No clear row in reach, as beside a tall round icon: about half a line.
+    if y0 - top >= 0.7 * tall:
+        top = y0 - (tall // 2 if contact else 0)
+    if foot - y1 >= 0.7 * tall:
+        foot = y1 + (tall // 2 if contact else 0)
+    grown.y0 = min(grown.y0, top / 2)
+    grown.y1 = max(grown.y1, foot / 2 + 0.5)
+
+    if not contact:
+        return grown  # only a phone, email or link has an icon of its own
+    x = x0 - 1
+    while x > 0 and x0 - x < 5 * tall and not inked(x):
+        x -= 1
+    right = x
+    while x > 0 and right - x < 2 * tall and inked(x):
+        x -= 1
+    icon = pymupdf.Rect(x / 2, box.y0, right / 2 + 0.5, box.y1)
+    clear = x <= 0 or not any(inked(k) for k in range(max(0, x - tall // 2), x))
+    if 2 < right - x < 1.8 * tall and clear and not any(icon.intersects(k) for k in keepers):
+        grown.x0 = icon.x0 - 1
+    return grown
+
+
+def _erase_in_picture(page: pymupdf.Page, picture: _Picture, boxes: list[pymupdf.Rect]) -> None:
+    """Blank parts of a picture in its own pixels, so nothing is left underneath."""
+    doc = page.parent
+    pix = _load_picture(doc, picture.xref)
+    if pix.colorspace is None or pix.colorspace.n != 3 or pix.alpha:
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+        if pix.alpha:
+            pix = pymupdf.Pixmap(pix, 0)
+    clear = _load_picture(doc, picture.mask) if picture.mask else None
+    if clear is not None and (clear.width, clear.height) != (pix.width, pix.height):
+        clear = pymupdf.Pixmap(clear, pix.width, pix.height, None)
+    across, down = pix.width / picture.rect.width, pix.height / picture.rect.height
+    # The colours are all chosen before anything is blanked.
+    areas = []
+    for box in boxes:
+        box = box & picture.rect
+        if box.is_empty:
+            continue
+        area = pymupdf.IRect(
+            int((box.x0 - picture.rect.x0) * across), int((box.y0 - picture.rect.y0) * down),
+            min(pix.width, int((box.x1 - picture.rect.x0) * across) + 1),
+            min(pix.height, int((box.y1 - picture.rect.y0) * down) + 1),
+        )
+        colour = _rect_background(pix, pymupdf.Rect(area), WHITE)
+        areas.append((area, tuple(round(v * 255) for v in colour)))
+    for area, colour in areas:
+        pix.set_rect(area, colour)
+        if clear is not None:
+            clear.set_rect(area, (0,))
+    if clear is not None:
+        page.replace_image(picture.xref, pixmap=pymupdf.Pixmap(pix, clear))
+    else:
+        page.replace_image(picture.xref, stream=pix.tobytes("jpeg", jpg_quality=92))
+
+
 def _rects_for_span(
     spans: list[tuple[int, int, pymupdf.Rect]], start: int, end: int
 ) -> list[pymupdf.Rect]:
@@ -937,6 +1316,38 @@ def _area_after_building(piece: str) -> int:
     return end
 
 
+#: A piece ending or starting with one of these is a locality, not a building.
+AREA_WORD_RE = re.compile(
+    r"^(?:old|new|navi|lower|upper|greater|north|south|east|west)\b"
+    r"|(?:nagar|colony|pura?|puram?|wadi|vadi|gaon|gam|gram|vihar|ganj|bazaa?r|chowk|gate|char\s+rasta"
+    r"|circle|cross|east|west|north|south|sector|layout|village|taluka|dist|district|estate"
+    r"|extension|extn|camp|town|city|patiya|naka|phata|peth|bagh|marg|road)\.?$",
+    re.IGNORECASE,
+)
+
+
+def _unnamed_building(text: str) -> "tuple[int, int] | None":
+    """
+    A building with no word saying so: "Shree Kunj, Lakhanpura, Surat - 395999".
+
+    Read only on a line with a postcode, where the first of two or more
+    unfamiliar names before the city is the building and the next the area.
+    """
+    if not (re.search(r"\b\d{6}\b", text) or _spaced_pin_spans(text)) or _names_a_building(text):
+        return None
+    pieces = _pieces(text)
+    if len(pieces) < 3 or any(_is_door_number(p.strip()) for p in pieces):
+        return None
+    first = pieces[0].strip(" \t.;:|-–—")
+    if len(first.split()) < 2 or AREA_WORD_RE.search(first) or PLACE_RE.search(first):
+        return None
+    if not _is_area(pieces[0]) or not _is_area(pieces[1]) or PLACE_RE.search(pieces[1]):
+        return None
+    if not any(PLACE_RE.search(p) for p in pieces[2:]):
+        return None
+    return len(pieces[0]) - len(pieces[0].lstrip()), len(pieces[0])
+
+
 def _names_a_building(text: str) -> bool:
     return bool(
         ADDRESS_STRONG_RE.search(text) or ADDRESS_WEAK_RE.search(text) or _society_matches(text)
@@ -961,6 +1372,18 @@ def _area_on_upper_line(text: str) -> int:
             area = _area_after_building(piece)
             start = cursor + (area if area < len(piece) else len(piece) + 1)
         cursor += len(piece) + 1
+    if start is None:
+        # "Opp. Mehta Sports Ground, Lakhanpura, Bharuch," - the city and the area
+        # named just before it stay.
+        pieces = _pieces(text)
+        last = [p.strip(" \t.,;:|-–—/") for p in pieces]
+        while last and not last[-1]:
+            last.pop()
+        if len(last) >= 2 and PLACE_RE.fullmatch(last[-1]):
+            keep = len(last) - 1
+            if keep >= 2 and _is_area(last[keep - 1]) and not _is_door_number(last[keep - 1]):
+                keep -= 1
+            start = sum(len(p) + 1 for p in pieces[:keep])
     if start is None or start >= len(text):
         return len(text)
     rest = [piece for piece in _pieces(text[start:]) if piece.strip(" \t.,;:|-–—/")]
@@ -991,6 +1414,17 @@ def _names_only_a_place(piece: str) -> bool:
     if ADDRESS_LANDMARK_RE.match(stripped):
         return False  # "Near Bus Stand": how to find the door
     return True
+
+
+#: "CURRICULUM VITAE  C-14, Meghdoot Society": the title is not the address.
+CV_TITLE_RE = re.compile(
+    r"^\s*(?:curriculum\s+vitae|r[eé]sum[eé]|bio\s*-?\s*data|c\.?v\.?)\b[\s:\-–—|]*", re.IGNORECASE
+)
+
+
+def _after_title(text: str) -> int:
+    match = CV_TITLE_RE.match(text)
+    return match.end() if match else 0
 
 
 def _is_confirmed_address(text: str) -> tuple[bool, int]:
@@ -1082,6 +1516,8 @@ def _continues_an_address(text: str, protect: str) -> bool:
         return False
     if CONTACT_HEADING_RE.match(stripped):
         return False
+    if re.match(r"[SDWC]\s*/\s*[O0o]\b", stripped):
+        return False  # "S/O Ramesh Patel": whose son, not where
     if _protected_spans(stripped, protect):
         return False  # the candidate's own name line is never part of it
     # A line carrying a contact detail is a contact line, not an address one -
@@ -1590,13 +2026,32 @@ def _address_block_lines(
             block.append(below)
             below += 1
         after_building = False
+        unfinished = False  # the line above ended partway through a landmark
         for p in block[:-1]:
             text = lines[column[p]][0]
+            carried_on = unfinished
+            tail = [piece.strip() for piece in _pieces(text)][-1]
+            unfinished = bool(tail) and bool(
+                ADDRESS_LANDMARK_RE.match(tail) or (carried_on and "," not in text)
+            )
             # A line of its own under the building's name is the area.
-            area = after_building and all(_is_area(piece) for piece in _pieces(text) if piece.strip())
+            area = after_building and not carried_on and all(_is_area(piece) for piece in _pieces(text) if piece.strip())
             after_building = after_building or _names_a_building(text)
             if not area and not _protected_spans(text, protect) and not _is_known_places(text):
                 whole.add(column[p])
+        # The last line is kept for its city, but "B/H. Meghdoot Soc.," with
+        # the city a line further on holds none.
+        text = lines[column[block[-1]]][0]
+        pieces = [piece for piece in _pieces(text) if piece.strip(" \t.,;:|-–—/")]
+        if (
+            len(block) > 1
+            and _names_a_building(text)
+            and not PLACE_RE.search(text)
+            and not ORGANISATION_RE.search(text)
+            and not _protected_spans(text, protect)
+            and not any(_is_area(piece) or _area_after_building(piece) < len(piece) for piece in pieces)
+        ):
+            whole.add(column[block[-1]])
     return whole
 
 
@@ -1724,7 +2179,7 @@ def _is_known_places(text: str) -> bool:
     Only whole pieces the place list knows count: "Raipur Gate" is a locality
     that happens to start with a city's name, and it still goes.
     """
-    pieces = [p.strip(" \t.,;:|-–—/") for p in _pieces(text)]
+    pieces = [_without_postcodes(p).strip(" \t.,;:|-–—/") for p in _pieces(text)]
     pieces = [p for p in pieces if p]
     return bool(pieces) and all(PLACE_RE.fullmatch(p) for p in pieces)
 
@@ -1799,10 +2254,15 @@ def _location_spans(
         loose = not confirmed
         context = _has_address_context(text)
         cursor = 0
-        for piece in _pieces(text):
+        # "Surat - 395017 | +91 98250 12345": the phone and email are taken out
+        # on their own, and must not make the city look like a door number.
+        plain = text
+        for s, e in [m.span() for m in EMAIL_RE.finditer(text)] + list(_phone_spans(text)):
+            plain = plain[:s] + " " * (e - s) + plain[e:]
+        for piece in _pieces(plain):
             start, end = cursor, cursor + len(piece)
             cursor = end + 1
-            stripped = piece.strip()
+            stripped = piece.strip(" \t|•·")
             if _names_only_a_place(stripped):
                 continue
             # On a line that only looks like an address, a piece has to be
@@ -1832,6 +2292,12 @@ def _location_spans(
     if REDACT_CITY_AND_AREA:
         spans += [(m.start(), m.end(), "location") for m in PLACE_RE.finditer(text)]
 
+    building = _unnamed_building(text) if confirmed else None
+    if building:
+        spans.append((*building, "location"))
+
+    title = _after_title(text)
+    spans = [(max(s, title), e, cat) for s, e, cat in spans if e > title]
     return [(s, e, cat) for s, e, cat in spans if not clashes(s, e)]
 
 
@@ -1942,8 +2408,8 @@ def _unreadable_letters(
 
     A name set in small capitals often uses special letter shapes the PDF has
     no character for. They look just like an icon font's glyphs, and sitting
-    right above the phone and email they were taken out: "Sonam Sharma" came
-    out as "Son  Sh m". A letter touches the rest of its word in the same font;
+    right above the phone and email they were taken out: "Asha Verma" came
+    out as "Ash  Ve m". A letter touches the rest of its word in the same font;
     an icon stands on its own, or against a detail that is going.
     """
     letters: set[int] = set()
@@ -2596,10 +3062,23 @@ PHOTO_MIN_COLOURS = 120
 PHOTO_MIN_GREYS = 60
 
 
+def _load_picture(doc: pymupdf.Document, xref: int) -> pymupdf.Pixmap:
+    """
+    A picture's pixels, as a copy that is safe to change.
+
+    The library keeps the picture it hands out and gives the same one again, so
+    shrinking or painting it would spoil it for everything after.
+    """
+    pix = pymupdf.Pixmap(doc, xref)
+    if pix.colorspace is None:
+        return pix  # a mask: one value a dot, never changed in place
+    return pymupdf.Pixmap(pix.colorspace, pix.width, pix.height, pix.samples, pix.alpha)
+
+
 def _looks_photographic(doc: pymupdf.Document, xref: int) -> bool:
     """Whether the picture has a photo's spread of colours, not a logo's few."""
     try:
-        pix = pymupdf.Pixmap(doc, xref)
+        pix = _load_picture(doc, xref)
         if pix.colorspace is None:
             return False
         if pix.colorspace.n not in (1, 3):
@@ -2805,7 +3284,10 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
     carried_section: str | None = None
 
     for page in doc:
-        if not page.get_text().strip():
+        pictures_read = _read_pictures(page)
+        if any(sum(ch.isalnum() for ch in t) >= 3 for p in pictures_read for t, _s in p.lines):
+            report.pages_read_from_pictures.append(page.number + 1)
+        elif not page.get_text().strip():
             report.pages_without_text.append(page.number + 1)
 
         # Rendered before redaction so we can match the paper colour. dpi=72
@@ -2820,7 +3302,18 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
 
         # Materialised rather than streamed: an address runs over several lines
         # and only one of them proves it, so the lines have to be seen together.
-        page_lines = list(_line_groups(page))
+        page_lines = _join_spread_rows(list(_line_groups(page)))
+        typed = [box for box in _line_boxes(page_lines) if box is not None]
+        first_read = len(page_lines)
+        read_from: list[_Picture] = []
+        for picture in pictures_read:
+            for text, spans in picture.lines:
+                box = _line_boxes([(text, spans)])[0]
+                # A scan already made searchable has the same words as text.
+                if any((box & other).get_area() > 0.5 * box.get_area() for other in typed):
+                    continue
+                page_lines.append((text, spans))
+                read_from.append(picture)
         geometry = [
             (
                 text,
@@ -2852,6 +3345,8 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
             found: list[tuple[int, int, str]] = []
             found += [(m.start(), m.end(), "email") for m in EMAIL_RE.finditer(text)]
             found += [(s, e, "url") for s, e in _url_spans(text)]
+            if number >= first_read:
+                found += [(m.start(), m.end(), "email") for m in PICTURE_EMAIL_RE.finditer(text)]
             line_top = min(rect.y0 for _s, _e, rect in spans) if spans else 0.0
             ids = _id_spans(
                 text,
@@ -2878,7 +3373,7 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
                 # A street or door line of a multi-line address: nothing on it
                 # is the city, so the whole line goes, but for an area written
                 # after the building's name.
-                found.append((0, _area_on_upper_line(text), "location"))
+                found.append((_after_title(text), _area_on_upper_line(text), "location"))
             else:
                 in_header = REDACT_LOCATIONS_EVERYWHERE or line_top <= header_limit
                 found += _location_spans(
@@ -2965,15 +3460,30 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
             for (text, _spans), kept in zip(page_lines, line_hits)
         ]
         _clear_marks_beside(page_lines, boxes, removed)
-        for (text, spans), kept, gone in zip(page_lines, line_hits, removed):
+        picture_targets: dict[int, list[tuple[pymupdf.Rect, bool]]] = {}
+        picture_kept: dict[int, list[pymupdf.Rect]] = {}
+        for number, ((text, spans), kept, gone) in enumerate(zip(page_lines, line_hits, removed)):
             for start, end, category in kept:
                 report.add(category, text[start:end])
+            contact = any(cat in ("email", "phone", "url", "heading") for _s, _e, cat in kept)
+            if number >= first_read:
+                source = id(read_from[number - first_read])
+                rest = [ch for i, ch in enumerate(text) if i not in gone and ch.isalnum()]
+                if len(rest) >= 3 and len(set(rest)) >= 2:  # "ooo" is an icon misread
+                    picture_kept.setdefault(source, []).extend(
+                        rect for i, _e, rect in spans if i not in gone and not text[i].isspace()
+                    )
             start = None
             for i in range(len(text) + 1):
                 if i in gone and start is None:
                     start = i
                 elif i not in gone and start is not None:
-                    targets.extend(_rects_for_span(spans, start, i))
+                    if number >= first_read:
+                        picture_targets.setdefault(source, []).extend(
+                            (rect, contact) for rect in _rects_for_span(spans, start, i)
+                        )
+                    else:
+                        targets.extend(_rects_for_span(spans, start, i))
                     start = None
 
         # A contact link's own rectangle counts as a place a detail sat, so an
@@ -2985,11 +3495,11 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
         drawings = [d["rect"] for d in page.get_drawings() if d.get("rect")]
         cores = _contact_icons(
             page,
-            targets + link_rects,
+            targets + link_rects + [rect for found in picture_targets.values() for rect, _c in found],
             chars,
             letters,
             drawings,
-            name_is_text=not protect or _squash(protect) in _squash(page.get_text()),
+            name_is_text=not protect or _squash(protect) in _squash("".join(text for text, _spans in page_lines)),
         )
         cores += [
             rect
@@ -3044,7 +3554,7 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
             # Text only on this pass: a redaction box that happens to graze a
             # photograph must not damage it.
             page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
-            _remove_what_is_left(page, page_lines, removed)
+            _remove_what_is_left(page, page_lines[:first_read], removed)
 
         # The little LinkedIn or GitHub glyph beside a link survives the text
         # being deleted, leaving an icon pointing at nothing, so it goes in a
@@ -3066,6 +3576,36 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
                     )
                 if group:
                     page.apply_redactions(**options)
+
+        for picture in pictures_read:
+            boxes_out: list[pymupdf.Rect] = []
+            photo = _picture_photo(picture, page)
+            if photo is not None and (photo & picture.rect).get_area() > 0.7 * picture.rect.get_area():
+                # The picture is the photo and nothing else: it goes whole.
+                page.delete_image(picture.xref)
+                report.add("photo", "Candidate photo")
+                _remove_photo_frame(page, picture.rect)
+                picture.sheet.close()
+                continue
+            if photo is not None:
+                boxes_out.append(photo)
+                report.add("photo", "Candidate photo")
+            found_here = picture_targets.get(id(picture), [])
+            kept_here = picture_kept.get(id(picture), [])
+            if found_here:
+                view = picture.sheet[0].get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False)
+                shift = pymupdf.Point(picture.rect.x0, picture.rect.y0)
+                near = [rect - (shift.x, shift.y, shift.x, shift.y) for rect in kept_here]
+                for rect, contact in found_here:
+                    box = rect + (-1.5, -1.5, 1.5, 1.5)
+                    box = _grown_over_marks(
+                        view, box - (shift.x, shift.y, shift.x, shift.y), near, contact
+                    )
+                    box = box + (shift.x, shift.y, shift.x, shift.y)
+                    boxes_out.append(_clear_of_letters(box, kept_here))
+            if boxes_out:
+                _erase_in_picture(page, picture, boxes_out)
+            picture.sheet.close()
 
         _remove_photo(page, report)
 
@@ -3794,6 +4334,33 @@ def _details_box_height(size: pymupdf.Rect, details: CvDetails) -> float:
         scratch.close()
 
 
+def _picture_bands(page: pymupdf.Page, rect: pymupdf.Rect) -> list[list[float]]:
+    """
+    The rows of a picture that show something, top to bottom.
+
+    A heading made as one picture has a large hole once the photo in it is
+    gone; the blank rows are left out so that the hole closes like any other.
+    """
+    area = rect & page.rect
+    if area.is_empty or area.height < 2 * MAX_CONTENT_GAP:
+        return [[rect.y0, rect.y1]]
+    pix = page.get_pixmap(clip=area, colorspace=pymupdf.csGRAY, alpha=False)
+    paper = round(sum(v * w for v, w in zip(_page_background(page.get_pixmap()), (0.3, 0.59, 0.11))) * 255)
+    data, stride = pix.samples, pix.stride
+    bands: list[list[float]] = []
+    for y in range(pix.height):
+        row = data[y * stride : (y + 1) * stride]
+        if max(row) - min(row) <= 6 and abs(row[0] - paper) <= 6:
+            continue
+        at = pix.y + y
+        if bands and at - bands[-1][1] <= 1:
+            bands[-1][1] = at + 1
+        else:
+            bands.append([at, at + 1])
+    # A little room, so a thin rule at the edge of a band is not cut off.
+    return [[max(rect.y0, top - 1.5), min(rect.y1, end + 1.5)] for top, end in bands]
+
+
 def _content_bottom(page: pymupdf.Page) -> float:
     """
     How far down the page the CV's content actually reaches.
@@ -3848,7 +4415,7 @@ def _content_segments(page: pymupdf.Page) -> list[tuple[float, float]]:
         for image in page.get_images(full=True):
             for rect in page.get_image_rects(image[0]):
                 if rect.width * rect.height < page_area * 0.9:
-                    spans.append([rect.y0, rect.y1])
+                    spans.extend(_picture_bands(page, rect))
     except Exception:  # image geometry is best-effort only
         pass
 

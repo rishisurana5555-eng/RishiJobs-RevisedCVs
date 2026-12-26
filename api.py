@@ -128,6 +128,7 @@ def preview_cv():
         looks_scanned=report.looks_scanned,
         note_truncated=report.note_truncated,
         pages_without_text=report.pages_without_text,
+        pages_read_from_pictures=report.pages_read_from_pictures,
         page_count=report.page_count,
         filename=cv_filename(details),
     )
