@@ -81,6 +81,20 @@ def test_home_address_goes_and_the_city_stays():
         assert left == kept, (lines, left)
 
 
+def test_current_location_starts_with_capitals():
+    for typed, shown in (
+        ("surat", "Surat"), ("  navi  mumbai ", "Navi Mumbai"), ("SURAT", "Surat"), ("sURAT", "Surat"),
+        ("NAVI MUMBAI, MAHARASHTRA", "Navi Mumbai, Maharashtra"), ("DELHI NCR", "Delhi NCR"), ("SURAT OR VAPI", "Surat or Vapi"),
+        ("surat, gujarat", "Surat, Gujarat"), ("delhi NCR", "Delhi NCR"),
+        ("surat/vapi (open to pune)", "Surat/Vapi (Open to Pune)"), ("2nd floor, adajan", "2nd Floor, Adajan"),
+    ):
+        details = c.CvDetails.from_dict({
+            "candidate_name": "asha verma", "job_title": "Analyst", "current_location": typed,
+            "current_salary": "6", "notice_period": "30", "recruiter_note": "note",
+        })
+        assert details.current_location == shown, (typed, details.current_location)
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_"):

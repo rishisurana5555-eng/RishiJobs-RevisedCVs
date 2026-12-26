@@ -3875,6 +3875,36 @@ def format_person_name(text: str) -> str:
     )
 
 
+#: Joining words that stay small inside a place: "Surat, open to Pune or Vapi".
+_SMALL_WORDS = {"and", "or", "to", "of", "in", "at", "near", "for", "from", "but", "the"}
+
+
+#: Short forms that are written in capitals: "Delhi NCR", "MG Road".
+_PLACE_SHORT_FORMS = {
+    "NCR", "UP", "MP", "HP", "AP", "TN", "WB", "UK", "USA", "US", "UAE", "KSA",
+    "GIDC", "MIDC", "SEZ", "BKC", "MG", "SG", "CG", "SV", "LBS", "HSR", "BTM", "JP",
+}
+
+
+def format_location(text: str) -> str:
+    """
+    "surat, GUJARAT" -> "Surat, Gujarat": a capital first letter, the rest small.
+
+    Only a known short form typed in capitals keeps them, as in "Delhi NCR".
+    """
+    text = " ".join(text.split())
+
+    def cap(match: "re.Match[str]") -> str:
+        word = match.group()
+        if word in _PLACE_SHORT_FORMS:
+            return word
+        if match.start() and word.lower() in _SMALL_WORDS:
+            return word.lower()
+        return word[:1].upper() + word[1:].lower()
+
+    return re.sub(r"(?<![\w'’])[^\W\d_]+", cap, text)
+
+
 def is_above_norm(current: str, expected: str) -> bool:
     """True when the expected salary is more than 30% above the current one."""
     current_value = parse_salary(current)
@@ -3918,7 +3948,7 @@ class CvDetails:
         if not job_title:
             errors.append("Job title is required.")
 
-        location = " ".join(str(payload.get("current_location", "")).split())
+        location = format_location(str(payload.get("current_location", "")))
         if not location:
             errors.append("Current location is required.")
 
