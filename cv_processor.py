@@ -3000,6 +3000,164 @@ def _clear_marks_beside(
             return
 
 
+#: A link too long for its column carries on underneath, and there the rest of
+#: it ("ma-1a2b3c4d5") no longer looks like a link.
+WRAP_LINE_GAP = 0.9
+_LINK_TOKEN_RE = re.compile(r"[A-Za-z0-9._~%/?#=&+@-]*[A-Za-z0-9][A-Za-z0-9._~%/?#=&+@-]*")
+#: A link that plainly stops short: "https://", "linkedin.com/in/", "asha-".
+_LINK_UNFINISHED_RE = re.compile(
+    rf"(?:://|www\.|[-_=?&%]|(?:{_SOCIAL_SITES})\.{_SOCIAL_TLDS}/(?:(?:in|pub|company|profile|u|user|users)/?)?)$",
+    re.IGNORECASE,
+)
+#: The start of a profile address too short to be recognised by itself.
+_SITE_BROKEN_RE = re.compile(
+    rf"(?:https?:?/{{0,2}}|(?:https?://)?(?:www\.)?(?:{_SOCIAL_SITES})(?:\.[a-z]{{0,3}}/?)?)$", re.IGNORECASE
+)
+#: The number LinkedIn puts at the end of a profile's name.
+_PROFILE_NUMBER_RE = re.compile(r"(?:^|-)(?=[a-z]*\d)(?=\d*[a-z])[0-9a-z]{6,10}/?$")
+
+
+def _lined_up(box: pymupdf.Rect, other: pymupdf.Rect, start: float) -> bool:
+    """Whether a line starts, ends or is centred where the one above it does."""
+    slack = 0.6 * max(box.height, other.height)
+    return (
+        min(abs(other.x0 - box.x0), abs(other.x0 - start), abs(other.x1 - box.x1)) <= slack
+        or abs((other.x0 + other.x1) - (box.x0 + box.x1)) <= 2 * slack
+    )
+
+
+def _finishes_link(link: str, rest: str, whole_line: bool, full_width: bool) -> bool:
+    """Whether `rest`, on the line below, is the end of `link` above it."""
+    if _is_known_places(rest):
+        return False
+    if _LINK_UNFINISHED_RE.search(link) or rest[0] in "/?=&#":
+        return True
+    if _SITE_BROKEN_RE.search(link) and URL_RE.fullmatch(link + rest) and re.search(r"[./]", rest):
+        return True
+    if not whole_line:
+        return False
+    # Ordinary words under a link start with a capital or have a space.
+    ordinary = not rest[0].islower() or rest != rest.lower()
+    if not re.search(r"linkedin\.", link, re.IGNORECASE):
+        # Under a project's link, "python" or "html/css" is a skill: only a
+        # link that filled its column has run on, and not into a plain word.
+        return full_width and not ordinary and bool(re.search(r"[\d_/=]", rest))
+    number = _PROFILE_NUMBER_RE.search(link)
+    if number and len(number.group().strip("-/")) >= 8:
+        return False  # the profile's number ends it
+    if _PROFILE_NUMBER_RE.search(rest) or not ordinary:
+        return True
+    # The number itself cut in two: "asha-1a2b" above "3c4d5".
+    return bool(re.search(r"-[0-9a-z]*\d[0-9a-z]*$", link)) and bool(
+        re.search(r"-[0-9a-z]{8,9}$", link + rest)
+    )
+
+
+def _wrapped_contacts(
+    page_lines: list[tuple[str, list[tuple[int, int, pymupdf.Rect]]]],
+    boxes: list[pymupdf.Rect | None],
+    line_hits: list[list[tuple[int, int, str]]],
+    protect: str,
+) -> None:
+    """Add the other half of every link or email that runs onto the next line."""
+    order = sorted((n for n, box in enumerate(boxes) if box is not None), key=lambda n: boxes[n].y0)
+    carried: dict[int, str] = {}  # the link so far, for one on three lines
+
+    def column_end(box: pymupdf.Rect) -> float:
+        return max(b.x1 for b in boxes if b is not None and abs(b.x0 - box.x0) <= box.height)
+
+    for number in order:
+        text, spans = page_lines[number]
+        last = re.search(r"\S+(?=\s*$)", text)
+        below = _value_below(number, boxes)
+        if last is None or below is None:
+            continue
+        box, under = boxes[number], boxes[below]
+        lower = page_lines[below][0]
+        first = re.match(r"\s*([^\s|,;]+)", lower)
+        if first is None or under.y0 - box.y1 > WRAP_LINE_GAP * min(box.height, under.height):
+            continue
+        rest = first.group(1)
+        whole_line = not lower[first.end():].strip(" \t|,;")
+        if not _LINK_TOKEN_RE.fullmatch(rest) or not 0.75 <= under.height / box.height <= 1.33:
+            continue
+        # A link often has the candidate's name in it; the name itself, printed
+        # as words, is never touched.
+        if _protected_spans(lower, protect) and not (whole_line and re.search(r"[-\d_/@.]|^[a-z]+$", rest)):
+            continue
+        hit = next(
+            ((s, e, cat) for s, e, cat in line_hits[number]
+             if cat in ("url", "email") and s < last.end() <= e),
+            None,
+        )
+        token = text[last.start():last.end()]
+        start = next((rect.x0 for s, _e, rect in spans if s == last.start()), box.x0)
+        if not _lined_up(box, under, start):
+            continue
+        known = bool(EMAIL_RE.search(rest) or _url_spans(rest))
+
+        category = ""
+        if hit is not None and hit[2] == "url":
+            link = carried.get(number, "") + token
+            if re.search(r"[./]", link) and not known and _finishes_link(
+                link, rest, whole_line, box.x1 - box.x0 >= 0.85 * (column_end(box) - box.x0)
+            ):
+                category = "url"
+        elif hit is not None:
+            # "asha@example.co" above "m".
+            if whole_line and re.search(r"\.co$", token) and re.fullmatch(r"m|\.[a-z]{2}", rest):
+                category = "email"
+        elif "@" not in token and _SITE_BROKEN_RE.search(token) and URL_RE.fullmatch(token + rest):
+            category = "url"
+        elif ("@" in token) != ("@" in rest) and EMAIL_RE.fullmatch(token + rest):
+            # Split at or after the @, or inside the name before it. There the
+            # half above has to look like one: "asha.v12", not a word.
+            if "@" in token or rest[0] == "@" or (
+                token == text.strip() and re.fullmatch(r"(?=.*[\d._])[a-z0-9._+-]+", token)
+            ):
+                category = "email"
+        if not category:
+            continue
+        if hit is None:
+            line_hits[number].append((last.start(), last.end(), category))
+        line_hits[below].append((first.start(1), first.end(1), category))
+        if whole_line and category == "url":
+            carried[below] = carried.get(number, "") + token
+
+
+def _linkedin_badges(
+    page_lines: list[tuple[str, list[tuple[int, int, pymupdf.Rect]]]],
+    boxes: list[pymupdf.Rect | None],
+    line_hits: list[list[tuple[int, int, str]]],
+) -> None:
+    """
+    Remove a LinkedIn mark typed as the plain letters "in" beside its link.
+
+    To the PDF it is a word like any other, so the icon tests never see it.
+    """
+    for number, (text, spans) in enumerate(page_lines):
+        starts = [
+            s for s, e, cat in line_hits[number]
+            if cat == "url" and re.search(r"linked\s*in", text[s:e], re.IGNORECASE)
+        ]
+        if not starts or boxes[number] is None:
+            continue
+        start = min(starts)
+        typed = re.search(r"(?:^|[|•·●▪])\s*(in)\s+$", text[:start], re.IGNORECASE)
+        if typed:
+            line_hits[number].append((typed.start(1), typed.end(1), "url"))
+        left = next((rect.x0 for s, _e, rect in spans if s == start), boxes[number].x0)
+        for other, (word, _spans) in enumerate(page_lines):
+            box = boxes[other]
+            if (
+                box is not None
+                and word.strip().lower() == "in"
+                and _same_row(boxes[number], box)
+                and -2 <= left - box.x1 <= ICON_MAX_SIZE
+            ):
+                line_hits[other].append((0, len(word), "url"))
+
+
 def _survives(text: str, hits: list[tuple[int, int, str]]) -> bool:
     """Whether anything readable is left on a line once its hits are removed."""
     gone = _removed_characters(text, hits)
@@ -3398,6 +3556,8 @@ def redact_contacts(doc: pymupdf.Document, candidate_name: str = "") -> Redactio
         # ("Contact Number  : +91 ...") the label and its value are separate
         # lines of text on the same row.
         boxes = _line_boxes(page_lines)
+        _wrapped_contacts(page_lines, boxes, line_hits, protect)
+        _linkedin_badges(page_lines, boxes, line_hits)
         for number, (text, _spans) in enumerate(page_lines):
             if _protected_spans(text, protect):
                 continue

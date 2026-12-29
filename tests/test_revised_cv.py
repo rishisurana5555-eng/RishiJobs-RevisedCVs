@@ -35,6 +35,49 @@ def test_no_brackets_labels_or_marks_left():
         assert redact([(40, 60, 9, line)]) == kept, line
 
 
+def test_a_link_or_email_on_two_lines_goes_whole():
+    for lines, kept in (
+        (("https://www.linkedin.com/in/asha-ver", "ma-1a2b3c4d5"), ""),
+        (("linkedin.com/in/", "asha-verma"), ""),
+        (("linkedin.com/in/asha-", "Verma-1a2b3c4d5"), ""),
+        (("linkedin.com/in/ashaver", "ma"), ""),
+        (("https://www.linkedin", ".com/in/asha-verma"), ""),
+        (("https://www.linkedin.com/in/a", "sha-kumari-devi-", "verma-1a2b3c4d5"), ""),
+        (("LinkedIn: linkedin.com/in/asha-ver", "ma-1a2b3c4d5"), ""),
+        (("linkedin.com/in/asha-verma-1a2b", "3c4d5"), ""),
+        (("https://sites.example.com/portfolio/asha", "verma/work_2024"), ""),
+        (("asha.verma1990@gma", "il.com"), ""),
+        (("asha.verma1990", "@example.com"), ""),
+        (("asha.ver", "ma1990@example.com"), ""),
+        (("asha.verma@example.co", "m"), ""),
+        # What only sits under a link or an email stays.
+        (("linkedin.com/in/asha-verma", "Surat, Gujarat"), "Surat, Gujarat"),
+        (("linkedin.com/in/asha-verma", "surat"), "surat"),
+        (("linkedin.com/in/asha-verma/", "Surat"), "Surat"),
+        (("linkedin.com/in/asha-verma", "EDUCATION"), "EDUCATION"),
+        (("linkedin.com/in/asha-verma", "Date of Birth: 12 May 1990"), "Date of Birth: 12 May 1990"),
+        (("https://github.com/asha/shop", "e-commerce site for a retail client"), "e-commerce site for a retail client"),
+        (("https://shop.example.com", "e-commerce"), "e-commerce"),
+        (("https://github.com/asha/shop", "python"), "python"),
+        (("https://github.com/asha/shop", "html/css", "Online shop for a large retail client in Surat"), "html/css / Online shop for a large retail client in Surat"),
+        (("linkedin.com/in/asha-verma-1a2b3c4d5", "tally"), "tally"),
+        (("linkedin.com/in/asha-verma", "2019"), "2019"),
+        (("asha@example.com", "Gujarat"), "Gujarat"),
+        (("Languages", "asha@example.com"), "Languages"),
+    ):
+        left = redact([(70, 200 + i * 12, 9, line) for i, line in enumerate(lines)])
+        assert left == kept, (lines, left)
+
+
+def test_the_letters_in_beside_a_linkedin_link_go():
+    link = [(70, 200, 9, "https://www.linkedin.com/in/asha-ver"), (70, 212, 9, "ma-1a2b3c4d5")]
+    assert redact([(50, 202, 12, "in")] + link) == ""
+    assert redact([(50, 200, 9, "in linkedin.com/in/asha-v")]) == ""
+    # Any other "in" is a word.
+    assert redact([(50, 240, 9, "in")] + link) == "in"
+    assert redact([(50, 200, 9, "Trained in Surat")]) == "Trained in Surat"
+
+
 def test_ordinary_text_is_untouched():
     for line in ("Tools: Excel (Advanced), Tally & SAP; B.Com (Hons.) - 2019", "1) Calls  2) Deals (B2B)", "Foo Pvt. Ltd. (Surat), Gujarat"):
         assert redact([(40, 500, 9, line), (40, 520, 9, "98250 12345")]) == line, line
